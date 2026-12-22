@@ -1,0 +1,253 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+type NewEvent struct {
+	ID          string `json:"id"`
+	Mode        string `json:"mode"`
+	Capacity    int    `json:"capacity"`
+	Rate        int    `json:"rate"`
+	HoldSeconds int    `json:"hold_seconds"`
+}
+
+// Gap is a range (From, To] of numbers that may never have been issued.
+type Gap struct {
+	From int64 `json:"from"`
+	To   int64 `json:"to"`
+}
+
+type Event struct {
+	ID          string `json:"id"`
+	Mode        string `json:"mode"`
+	State       string `json:"state"`
+	Capacity    int    `json:"capacity"`
+	Rate        int    `json:"rate"`
+	HoldSeconds int    `json:"hold_seconds"`
+	Serving     int64  `json:"serving"`
+	Issued      int64  `json:"issued"`
+	Ceiling     int64  `json:"ceiling"`
+	Epoch       int64  `json:"epoch"`
+	Gaps        []Gap  `json:"gaps"`
+	SoldOut     bool   `json:"sold_out"`
+}
+
+// Patch changes the fields that are set.
+type Patch struct {
+	State       *string `json:"state"`
+	Capacity    *int    `json:"capacity"`
+	Rate        *int    `json:"rate"`
+	HoldSeconds *int    `json:"hold_seconds"`
+}
+
+// Epoch is a range (Base, Ceiling] of numbers owned by one Redis installation.
+type Epoch struct{ Epoch, Base, Ceiling int64 }
+
+var transitions = map[string][]string{
+	StateScheduled: {StateQueueing, StateOpen, StateClosed},
+	StateQueueing:  {StateOpen, StatePaused, StateClosed},
+	StateOpen:      {StatePaused, StateClosed},
+	StatePaused:    {StateOpen, StateClosed},
+}
+
+func (s *Store) CreateEvent(ctx context.Context, e NewEvent) error {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO events (id, mode, capacity, rate, hold_seconds) VALUES ($1,$2,$3,$4,$5)`,
+			e.ID, e.Mode, e.Capacity, e.Rate, e.HoldSeconds); err != nil {
+			return err
+		}
+		return addSlots(ctx, tx, e.ID, e.Capacity)
+	})
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "23505" {
+		return ErrExists
+	}
+	return err
+}
+
+func addSlots(ctx context.Context, tx pgx.Tx, id string, n int) error {
+	_, err := tx.Exec(ctx, `INSERT INTO slots (event_id) SELECT $1 FROM generate_series(1, $2::int)`, id, n)
+	return err
+}
+
+const eventSelect = `
+SELECT e.id, e.mode, e.state, e.capacity, e.rate, e.hold_seconds, e.serving, e.issued, e.ceiling, e.epoch,
+       ARRAY(SELECT from_no FROM event_gaps g WHERE g.event_id = e.id ORDER BY from_no),
+       ARRAY(SELECT to_no FROM event_gaps g WHERE g.event_id = e.id ORDER BY from_no),
+       e.mode = 'inventory'
+         AND NOT EXISTS (SELECT 1 FROM slots WHERE event_id = e.id AND state = 'free')
+         AND NOT EXISTS (SELECT 1 FROM slots WHERE event_id = e.id AND state = 'held')
+FROM events e `
+
+func scanEvent(row pgx.CollectableRow) (Event, error) {
+	var e Event
+	var from, to []int64
+	err := row.Scan(&e.ID, &e.Mode, &e.State, &e.Capacity, &e.Rate, &e.HoldSeconds,
+		&e.Serving, &e.Issued, &e.Ceiling, &e.Epoch, &from, &to, &e.SoldOut)
+	e.Gaps = make([]Gap, len(from))
+	for i := range from {
+		e.Gaps[i] = Gap{From: from[i], To: to[i]}
+	}
+	return e, err
+}
+
+func (s *Store) GetEvent(ctx context.Context, id string) (Event, error) {
+	rows, _ := s.pool.Query(ctx, eventSelect+`WHERE e.id = $1`, id)
+	e, err := pgx.CollectExactlyOneRow(rows, scanEvent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return e, ErrNotFound
+	}
+	return e, err
+}
+
+// ActiveEvents lists events that need a controller.
+func (s *Store) ActiveEvents(ctx context.Context) ([]Event, error) {
+	rows, _ := s.pool.Query(ctx, eventSelect+`WHERE e.state IN ('queueing','open','paused') ORDER BY e.id`)
+	return pgx.CollectRows(rows, scanEvent)
+}
+
+// Snapshot returns every event a client may still ask about, keyed by id.
+func (s *Store) Snapshot(ctx context.Context) (map[string]Event, error) {
+	rows, _ := s.pool.Query(ctx, eventSelect+`WHERE e.state <> 'closed' OR e.closed_at > now() - interval '1 day'`)
+	list, err := pgx.CollectRows(rows, scanEvent)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]Event, len(list))
+	for _, e := range list {
+		out[e.ID] = e
+	}
+	return out, nil
+}
+
+// SlotCounts returns the number of slots per state.
+func (s *Store) SlotCounts(ctx context.Context, id string) (map[string]int64, error) {
+	out := map[string]int64{"free": 0, SlotHeld: 0, SlotConfirmed: 0}
+	rows, err := s.pool.Query(ctx, `SELECT state, count(*) FROM slots WHERE event_id=$1 GROUP BY state`, id)
+	if err != nil {
+		return nil, err
+	}
+	var state string
+	var n int64
+	_, err = pgx.ForEachRow(rows, []any{&state, &n}, func() error { out[state] = n; return nil })
+	return out, err
+}
+
+func (s *Store) UpdateEvent(ctx context.Context, id string, p Patch) (Event, error) {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var state string
+		var capacity int
+		err := tx.QueryRow(ctx, `SELECT state, capacity FROM events WHERE id=$1 FOR UPDATE`, id).Scan(&state, &capacity)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if p.State != nil && *p.State != state && !slices.Contains(transitions[state], *p.State) {
+			return ErrBadTransition
+		}
+		if p.Capacity != nil && *p.Capacity > capacity {
+			if err := addSlots(ctx, tx, id, *p.Capacity-capacity); err != nil {
+				return err
+			}
+		} else if p.Capacity != nil && *p.Capacity < capacity {
+			if err := removeSlots(ctx, tx, id, capacity, *p.Capacity); err != nil {
+				return err
+			}
+		}
+		_, err = tx.Exec(ctx, `UPDATE events SET state=COALESCE($2::text,state), capacity=COALESCE($3,capacity),
+			rate=COALESCE($4,rate), hold_seconds=COALESCE($5,hold_seconds),
+			closed_at=CASE WHEN $2::text='closed' THEN COALESCE(closed_at, now()) ELSE closed_at END WHERE id=$1`,
+			id, p.State, p.Capacity, p.Rate, p.HoldSeconds)
+		return err
+	})
+	if err != nil {
+		return Event{}, err
+	}
+	return s.GetEvent(ctx, id)
+}
+
+func removeSlots(ctx context.Context, tx pgx.Tx, id string, from, to int) error {
+	tag, err := tx.Exec(ctx, `DELETE FROM slots WHERE id IN (
+		SELECT id FROM slots WHERE event_id=$1 AND state='free' LIMIT $2 FOR UPDATE SKIP LOCKED)`, id, from-to)
+	if err != nil {
+		return err
+	}
+	if removed := int(tag.RowsAffected()); removed < from-to {
+		return &CapacityError{Min: from - removed}
+	}
+	return nil
+}
+
+// BeginEpoch reserves a fresh range above everything ever reserved and records
+// the numbers that may be missing below it. redisSeq is the last number the
+// surviving Redis knows about, or 0.
+func (s *Store) BeginEpoch(ctx context.Context, id string, redisSeq, block int64) (Epoch, error) {
+	var out Epoch
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var issued, ceiling, epoch int64
+		err := tx.QueryRow(ctx, `SELECT issued, ceiling, epoch FROM events WHERE id=$1 FOR UPDATE`, id).
+			Scan(&issued, &ceiling, &epoch)
+		if err != nil {
+			return err
+		}
+		if from := max(issued, redisSeq); from < ceiling {
+			tag, err := tx.Exec(ctx, `UPDATE event_gaps SET to_no=$3 WHERE event_id=$1 AND to_no=$2`, id, from, ceiling)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				if _, err := tx.Exec(ctx, `INSERT INTO event_gaps VALUES ($1,$2,$3)`, id, from, ceiling); err != nil {
+					return err
+				}
+			}
+		}
+		out = Epoch{Epoch: epoch + 1, Base: ceiling, Ceiling: ceiling + block}
+		_, err = tx.Exec(ctx, `UPDATE events SET epoch=$2, issued=$3, ceiling=$4 WHERE id=$1`,
+			id, out.Epoch, out.Base, out.Ceiling)
+		return err
+	})
+	return out, err
+}
+
+// ExtendCeiling raises the ceiling if nobody changed it since it was read.
+func (s *Store) ExtendCeiling(ctx context.Context, id string, epoch, old, block int64) (int64, error) {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE events SET ceiling=ceiling+$4 WHERE id=$1 AND epoch=$2 AND ceiling=$3`, id, epoch, old, block)
+	if err != nil {
+		return 0, err
+	}
+	if tag.RowsAffected() == 0 {
+		return 0, ErrStaleEpoch
+	}
+	return old + block, nil
+}
+
+// Progress stores the issued and serving numbers; neither ever goes back.
+func (s *Store) Progress(ctx context.Context, id string, epoch, issued, serving int64) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE events SET issued=GREATEST(issued,$3), serving=GREATEST(serving,$4)
+		WHERE id=$1 AND epoch=$2`, id, epoch, issued, serving)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrStaleEpoch
+	}
+	return err
+}
+
+// Supply counts reusable slots, up to limit, and claims made within window.
+func (s *Store) Supply(ctx context.Context, id string, limit int, window time.Duration) (free, claims int, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM (SELECT 1 FROM slots WHERE event_id=$1 AND state='free' LIMIT $2) f) +
+		(SELECT count(*) FROM (SELECT 1 FROM slots WHERE event_id=$1 AND state='held'
+			AND expires_at < now() - `+graceSQL+` LIMIT $2) x),
+		(SELECT count(*) FROM claims WHERE event_id=$1 AND created_at > now() - $3::interval)`,
+		id, limit, window.String()).Scan(&free, &claims)
+	return min(free, limit), claims, err
+}
