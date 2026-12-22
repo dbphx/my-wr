@@ -1,0 +1,67 @@
+# Local stack for trying the service and its failover. Not a production setup:
+# Postgres here is a single instance and nothing uses TLS.
+name: my-wr
+x-app: &app
+  build: .
+  image: my-wr:dev
+  environment: &env
+    WR_DATABASE_URL: postgres://wr:wr@postgres:5432/wr?sslmode=disable
+    WR_REDIS_ADDRS: 10.213.7.21:26379,10.213.7.22:26379,10.213.7.23:26379
+    WR_REDIS_MASTER: wr
+  restart: unless-stopped
+  depends_on: { migrate: { condition: service_completed_successfully }, sentinel-1: { condition: service_started } }
+x-api: &api
+  <<: *app
+  environment:
+    <<: *env
+    WR_DB_CONNS: "40"
+    WR_SIGNING_SEED: ${WR_SIGNING_SEED:?run scripts/dev-env.sh first}
+    WR_USER_PUBLIC_KEY: ${WR_USER_PUBLIC_KEY:?}
+    WR_PARTNER_KEY: ${WR_PARTNER_KEY:?}
+    WR_ADMIN_KEY: ${WR_ADMIN_KEY:?}
+  healthcheck: { test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"], interval: 2s, retries: 20 }
+x-sentinel: &sentinel
+  image: redis:7.4-alpine
+  command: ["sh", "/sentinel.sh"]
+  volumes: ["./deploy/sentinel.sh:/sentinel.sh:ro"]
+  depends_on: [redis-1, redis-2]
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: wr, POSTGRES_PASSWORD: wr }
+    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=512MB", "-c", "max_wal_size=2GB"]
+    volumes: ["pg:/var/lib/postgresql/data"]
+    networks: [wr]
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "wr"], interval: 1s, retries: 60 }
+  migrate:
+    <<: *app
+    command: ["migrate"]
+    restart: "no"
+    depends_on: { postgres: { condition: service_healthy } }
+    networks: [wr]
+  redis-1:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    networks: { wr: { ipv4_address: 10.213.7.11 } }
+  redis-2:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--replicaof", "10.213.7.11", "6379"]
+    networks: { wr: { ipv4_address: 10.213.7.12 } }
+  sentinel-1: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.7.21 } } }
+  sentinel-2: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.7.22 } } }
+  sentinel-3: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.7.23 } } }
+  api-1: { <<: *api, networks: [wr] }
+  api-2: { <<: *api, networks: [wr] }
+  controller-1: { <<: *app, command: ["controller"], networks: [wr] }
+  controller-2: { <<: *app, command: ["controller"], networks: [wr] }
+  nginx:
+    image: nginx:1.27-alpine
+    volumes: ["./deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["127.0.0.1:8088:80"]
+    depends_on: { api-1: { condition: service_healthy }, api-2: { condition: service_healthy } }
+    networks: [wr]
+volumes: { pg: {} }
+networks:
+  wr:
+    name: my-wr
+    ipam: { config: [{ subnet: 10.213.7.0/24, ip_range: 10.213.7.128/25 }] }

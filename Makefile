@@ -12,3 +12,14 @@ test-down:
 	docker compose -f compose.test.yml down -v
 vet:
 	go vet ./...
+
+.PHONY: up down load chaos
+up:
+	./scripts/dev-env.sh
+	docker compose up -d --build --wait nginx controller-1 controller-2 sentinel-1 sentinel-2 sentinel-3
+down:
+	docker compose down
+load:
+	set -a; . ./.env; set +a; go run ./cmd/wrload -users 100000 -capacity 10000 -rate 5000 -status 10s
+chaos:
+	./scripts/chaos.sh
