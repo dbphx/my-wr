@@ -160,7 +160,7 @@ Kiểm thử bắt buộc, chạy với Redis và Postgres thật:
 - 1.000 người liên tiếp bỏ hàng: người kế tiếp vẫn được gọi trong khoảng 2 phút với tốc độ từ 100 số/giây.
 - Hạ API/controller giữa chừng: không cấp lố, không kẹt suất.
 - Xác nhận đua với quá hạn: một slot không bao giờ thuộc hai người.
-- Load test k6 cho lấy số, status và nhận slot.
+- Load test cho lấy số, status và nhận slot.
 
 Metric: độ dài hàng, `serving`, slot theo trạng thái, độ trễ, mốc còn lại, số lần phục hồi.
 
