@@ -1,6 +1,6 @@
 # Thiết kế Waiting Room
 
-Trạng thái: chờ duyệt. Các mục ghi **(đề xuất)** là lựa chọn của người thiết kế, chưa phải yêu cầu của chủ dự án.
+Trạng thái: đã duyệt ngày 2026-12-23, đã triển khai. Các mục ghi **(đề xuất)** là lựa chọn của người thiết kế, chưa phải yêu cầu của chủ dự án.
 
 ## 1. Mục đích
 
@@ -36,7 +36,7 @@ Cam kết 2 và 3 chỉ dựa vào Postgres, không phụ thuộc Redis. Điều
 - **Kafka + Postgres.** Log bền và có thứ tự trong partition, nhưng cấp số trả lời ngay, tra vị trí và hết hạn vẫn cần kho trạng thái riêng. Thêm một cụm phải vận hành. Phù hợp hơn khi nhiều hệ thống cần tiêu thụ sự kiện; có thể thêm sau qua outbox.
 - **Chỉ Postgres.** Ít thành phần nhất, nhưng đợt dồn lấy số sẽ tranh tài nguyên với việc cấp slot.
 
-Chủ dự án nêu Redis + Postgres hoặc Kafka. Redis + Postgres được đề xuất và không có phản đối; cần xác nhận khi duyệt tài liệu này.
+Chủ dự án nêu Redis + Postgres hoặc Kafka. Redis + Postgres được đề xuất và đã duyệt cùng tài liệu này.
 
 ## 4. Kiến trúc
 
@@ -78,7 +78,7 @@ Trong lúc phục hồi, lấy số trả 503 kèm `Retry-After`. Vé là token 
 
 ## 6. Chờ và gọi số
 
-`GET /events/{id}/status` trả `serving`, `state`, `poll_after`: giống nhau cho mọi người, cache 1 giây ở CDN/Nginx và trong API. Client so số của mình với `serving`; càng xa lượt, hỏi càng thưa (2 đến 30 giây, có jitter).
+`GET /events/{id}/status` trả `serving`, `state`, `sold_out`, `poll_after`: giống nhau cho mọi người, cache 1 giây ở CDN/Nginx và trong API. Client so số của mình với `serving`; càng xa lượt, hỏi càng thưa (2 đến 30 giây, có jitter).
 
 Mỗi giây, controller tăng `serving` thêm:
 
@@ -137,7 +137,7 @@ Không lấy được slot thì không ghi claim: trả "thử lại" nếu còn
 | `POST /claims/{id}/release` | hệ thống chính |
 | `POST /admin/events`, `PATCH /admin/events/{id}` | quản trị: tạo, mở, tạm dừng, đổi N và tốc độ |
 
-Danh tính user **(CẦN CHỐT, đề xuất)**: user đăng nhập trước, hệ thống chính ký JWT; phòng chờ không tự quản lý tài khoản. Đăng nhập vì vậy nằm trước phòng chờ và phải chịu được đợt dồn, hoặc user đăng nhập sớm. Hệ thống chính và quản trị dùng API key riêng.
+Danh tính user **(đã chốt)**: user đăng nhập trước, hệ thống chính ký JWT; phòng chờ không tự quản lý tài khoản. Đăng nhập vì vậy nằm trước phòng chờ và phải chịu được đợt dồn, hoặc user đăng nhập sớm. Hệ thống chính và quản trị dùng API key riêng.
 
 ## 9. Khi có sự cố
 

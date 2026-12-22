@@ -43,8 +43,8 @@
 - `(*Service) SignTicket(event, user string, no int64) (string, error)`; `ParseTicket(raw string) (Ticket, error)`; `Ticket{Event, User string; No int64}`
 - `(*Service) SignPass(event, user, claimID string, exp time.Time) (string, error)`; `VerifyUser(raw string) (string, error)`
 
-- [ ] Test: ticket đi vòng đúng; sửa chữ ký bị từ chối; pass không dùng được như ticket; JWT user thiếu `exp`, hết hạn, `sub` rỗng hoặc dài hơn 128 byte bị từ chối.
-- [ ] Cài đặt; `go test ./internal/token` PASS; commit.
+- [x] Test: ticket đi vòng đúng; sửa chữ ký bị từ chối; pass không dùng được như ticket; JWT user thiếu `exp`, hết hạn, `sub` rỗng hoặc dài hơn 128 byte bị từ chối.
+- [x] Cài đặt; `go test ./internal/token` PASS; commit.
 
 ### Task 2: Store Postgres
 
@@ -57,8 +57,8 @@
 - `BeginEpoch(ctx, id string, redisSeq, block int64) (Epoch, error)` với `Epoch{Epoch, Base, Ceiling int64}`; `ExtendCeiling(ctx, id string, epoch, old, block int64) (int64, error)`; `Progress(ctx, id string, epoch, issued, serving int64) error`; `Supply(ctx, id string, limit int, window time.Duration) (free, claims int, err error)`
 - Lỗi: `ErrNotFound, ErrNotCalled, ErrNotOpen, ErrNoSlot, ErrSoldOut, ErrExpired, ErrAlreadyConfirmed, ErrWrongMode, ErrBadTransition`, `*CapacityError{Min int}`
 
-- [ ] Test: 2.000 user song song tranh 100 suất -> đúng 100; một user với nhiều vé song song -> một slot; quá hạn chỉ thu hồi sau 5 giây; confirm đua thu hồi; heartbeat gia hạn; release trả slot; giảm N dưới mức đang dùng -> `CapacityError`; `BeginEpoch` không bao giờ trùng dải.
-- [ ] Cài đặt; `make test` PASS; commit.
+- [x] Test: 2.000 user song song tranh 100 suất -> đúng 100; một user với nhiều vé song song -> một slot; quá hạn chỉ thu hồi sau 5 giây; confirm đua thu hồi; heartbeat gia hạn; release trả slot; giảm N dưới mức đang dùng -> `CapacityError`; `BeginEpoch` không bao giờ trùng dải.
+- [x] Cài đặt; `make test` PASS; commit.
 
 ### Task 3: Queue Redis
 
@@ -69,8 +69,8 @@
 - `(*Queue) Join(ctx, event, user string, replace int64) (int64, error)`; lỗi `ErrRecovering, ErrExhausted, ErrOverloaded`
 - `Meta(ctx, event) (Meta, error)` với `Meta{Seq, Ceiling, Epoch int64; Valid bool}`; `Install(ctx, event string, epoch, base, ceiling int64) error`; `Extend(ctx, event string, epoch, ceiling int64) error`; `ExpireEvent(ctx, event) error`
 
-- [ ] Test: 5.000 user song song -> 1..5000 không trùng; gửi lại giữ số; chạm mốc -> `ErrExhausted`; install epoch cũ bị từ chối; failover hai lần giữa hai Redis khi chưa phục hồi -> `ErrRecovering`, sau phục hồi không trùng.
-- [ ] Cài đặt; `make test` PASS; commit.
+- [x] Test: 5.000 user song song -> 1..5000 không trùng; gửi lại giữ số; chạm mốc -> `ErrExhausted`; install epoch cũ bị từ chối; failover hai lần giữa hai Redis khi chưa phục hồi -> `ErrRecovering`, sau phục hồi không trùng.
+- [x] Cài đặt; `make test` PASS; commit.
 
 ### Task 4: Controller
 
@@ -78,8 +78,8 @@
 
 **Interfaces - Produces:** `Pacer.Next(now time.Time, free, claims, rate int) int`; `Advance(serving, n, issued int64, gaps []store.Gap) int64`; `New(st, q, Config) *Controller`; `Run(ctx) error`; `Tick(ctx) error`
 
-- [ ] Test: 1.000 người bỏ hàng, 1 slot, tốc độ 100 -> gọi tới người 1.001 trong 120 giây mô phỏng; không gọi khi hết slot; nhảy khoảng hở; không vượt `issued`; `Tick` khởi tạo, nới mốc và phục hồi; hai controller chỉ một leader.
-- [ ] Cài đặt; `make test` PASS; commit.
+- [x] Test: 1.000 người bỏ hàng, 1 slot, tốc độ 100 -> gọi tới người 1.001 trong 120 giây mô phỏng; không gọi khi hết slot; nhảy khoảng hở; không vượt `issued`; `Tick` khởi tạo, nới mốc và phục hồi; hai controller chỉ một leader.
+- [x] Cài đặt; `make test` PASS; commit.
 
 ### Task 5: HTTP API và binary
 
@@ -87,8 +87,8 @@
 
 **Interfaces - Produces:** các endpoint mục 8 của spec, thêm `/healthz`, `/readyz`, `/metrics`; lệnh `waitingroom api|controller|migrate|keygen`.
 
-- [ ] Test: luồng đầy đủ hai chế độ; thiếu JWT hoặc API key -> 401; ID lạ -> 404 có cache; `status` dùng dữ liệu cũ khi Postgres lỗi; lấy lại số sau quá hạn.
-- [ ] Cài đặt; `make test` PASS; commit.
+- [x] Test: luồng đầy đủ hai chế độ; thiếu JWT hoặc API key -> 401; ID lạ -> 404 có cache; `status` dùng dữ liệu cũ khi Postgres lỗi; lấy lại số sau quá hạn.
+- [x] Cài đặt; `make test` PASS; commit.
 
 ### Task 6: Môi trường chạy, sự cố và tải
 
@@ -96,6 +96,6 @@
 
 `wrload` viết bằng Go thay cho k6 vì cần ký JWT EdDSA và kiểm tra trùng số/cấp lố ngay trong lúc tạo tải.
 
-- [ ] Compose: Postgres, Redis master + replica + 3 Sentinel, 2 API, 2 controller, Nginx.
-- [ ] `chaos.sh`: giết Redis master, controller leader và một API trong lúc tải; 0 số trùng, số suất cấp <= N.
-- [ ] Đo lấy số, status, nhận slot; ghi số đo và cấu hình máy vào README; commit và push.
+- [x] Compose: Postgres, Redis master + replica + 3 Sentinel, 2 API, 2 controller, Nginx.
+- [x] `chaos.sh`: giết Redis master, controller leader và một API trong lúc tải; 0 số trùng, số suất cấp <= N.
+- [x] Đo lấy số, status, nhận slot; ghi số đo và cấu hình máy vào README; commit và push.
