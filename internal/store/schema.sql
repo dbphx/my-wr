@@ -42,8 +42,9 @@ CREATE INDEX IF NOT EXISTS slots_free ON slots (event_id) WHERE state = 'free';
 CREATE INDEX IF NOT EXISTS slots_expiry ON slots (event_id, expires_at) WHERE state = 'held';
 
 -- A ticket number can be exchanged once.
+-- No foreign key to events: checking it would make every claim lock the same row.
 CREATE TABLE IF NOT EXISTS claims (
-    event_id   text NOT NULL REFERENCES events (id),
+    event_id   text NOT NULL,
     ticket_no  bigint NOT NULL,
     id         uuid NOT NULL UNIQUE,
     user_id    text NOT NULL,

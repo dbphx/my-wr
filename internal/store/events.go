@@ -176,8 +176,12 @@ func (s *Store) UpdateEvent(ctx context.Context, id string, p Patch) (Event, err
 }
 
 func removeSlots(ctx context.Context, tx pgx.Tx, id string, from, to int) error {
-	tag, err := tx.Exec(ctx, `DELETE FROM slots WHERE id IN (
-		SELECT id FROM slots WHERE event_id=$1 AND state='free' LIMIT $2 FOR UPDATE SKIP LOCKED)`, id, from-to)
+	// Free slots go first, then abandoned holds. MATERIALIZED evaluates the limit once.
+	tag, err := tx.Exec(ctx, `WITH d AS MATERIALIZED (
+		SELECT id FROM slots WHERE event_id=$1
+			AND (state='free' OR (state='held' AND expires_at < now() - `+graceSQL+`))
+		ORDER BY state='free' DESC LIMIT $2 FOR UPDATE SKIP LOCKED)
+		DELETE FROM slots WHERE id IN (SELECT id FROM d)`, id, from-to)
 	if err != nil {
 		return err
 	}

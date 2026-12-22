@@ -28,6 +28,8 @@ const (
 	refreshEvery   = time.Second
 	requestTimeout = 3 * time.Second
 	claimWait      = time.Second
+	lookupTimeout  = 500 * time.Millisecond
+	adminTimeout   = time.Minute // creating a large event inserts a row per slot
 
 	maxCapacity = 1_000_000
 	maxRate     = 10_000
@@ -49,16 +51,24 @@ type Server struct {
 	cfg    Config
 	mux    *http.ServeMux
 	claims chan struct{}
+	lookup chan struct{}
 	// events is refreshed in the background, so clients polling never reach Postgres.
 	events atomic.Pointer[map[string]store.Event]
 }
 
 func New(s *store.Store, q *queue.Queue, t *token.Service, cfg Config) *Server {
-	h := &Server{store: s, queue: q, tokens: t, cfg: cfg, mux: http.NewServeMux(), claims: make(chan struct{}, cfg.MaxClaims)}
+	h := &Server{store: s, queue: q, tokens: t, cfg: cfg, mux: http.NewServeMux(), claims: make(chan struct{}, cfg.MaxClaims), lookup: make(chan struct{}, max(1, cfg.MaxClaims/4))}
 	h.handle("POST /events/{id}/tickets", h.join)
 	h.handle("GET /events/{id}/status", h.status)
 	h.handle("POST /events/{id}/claims", h.claim)
-	h.handle("POST /claims/{id}/confirm", h.partner(s.Confirm))
+	h.handle("POST /claims/{id}/confirm", h.partner(func(ctx context.Context, id string) (store.Claim, error) {
+		c, err := s.Confirm(ctx, id)
+		if errors.Is(err, store.ErrExpired) {
+			// The slot has moved on; the main system has to refund.
+			err = &apiError{code: 409, name: "slot_lost"}
+		}
+		return c, err
+	}))
 	h.handle("POST /claims/{id}/heartbeat", h.partner(s.Heartbeat))
 	h.handle("POST /claims/{id}/release", h.partner(s.Release))
 	h.handle("POST /admin/events", h.createEvent)
@@ -166,7 +176,12 @@ type handler func(r *http.Request) (code int, body any, err error)
 func (h *Server) handle(pattern string, fn handler) {
 	h.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+		limit := requestTimeout
+		if strings.Contains(pattern, " /admin/") && allowed(r, h.cfg.AdminKey) {
+			limit = adminTimeout
+			http.NewResponseController(w).SetWriteDeadline(start.Add(limit + 5*time.Second))
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), limit)
 		defer cancel()
 		r = r.WithContext(ctx)
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
@@ -189,7 +204,8 @@ func (h *Server) handle(pattern string, fn handler) {
 				out[k] = v
 			}
 			code, body = ae.code, out
-		} else if r.Method == http.MethodGet {
+		}
+		if r.Method == http.MethodGet && (code == http.StatusOK || code == http.StatusNotFound) {
 			w.Header().Set("Cache-Control", "public, max-age=1")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -247,20 +263,29 @@ func (h *Server) join(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	if no <= e.Serving {
+	if no <= e.Serving && !e.SoldOut && h.ticketSpent(r.Context(), e.ID, no) {
 		// Someone whose slot ran out starts again at the back of the queue.
-		spent, err := h.store.TicketSpent(r.Context(), e.ID, no)
-		if err != nil {
+		if no, err = h.queue.Join(r.Context(), e.ID, user, no); err != nil {
 			return 0, nil, err
-		}
-		if spent {
-			if no, err = h.queue.Join(r.Context(), e.ID, user, no); err != nil {
-				return 0, nil, err
-			}
 		}
 	}
 	ticket, err := h.tokens.SignTicket(e.ID, user, no)
 	return http.StatusOK, map[string]any{"ticket": ticket, "number": no}, err
+}
+
+// ticketSpent is best effort: when Postgres is busy or down the user keeps the
+// ticket they have, and a spent one is reported when they try to claim.
+func (h *Server) ticketSpent(ctx context.Context, event string, no int64) bool {
+	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
+	select {
+	case h.lookup <- struct{}{}:
+		defer func() { <-h.lookup }()
+	case <-ctx.Done():
+		return false
+	}
+	spent, err := h.store.TicketSpent(ctx, event, no)
+	return err == nil && spent
 }
 
 func (h *Server) status(r *http.Request) (int, any, error) {

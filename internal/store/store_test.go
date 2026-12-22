@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -364,5 +365,90 @@ func TestEpochRecordsGapAndProgressIsMonotonic(t *testing.T) {
 	}
 	if err := s.Progress(ctx, ev, e1.Epoch, 9999, 31); err == nil {
 		t.Fatal("stale epoch progressed")
+	}
+}
+
+// Release starts while a confirm is still uncommitted and must see its outcome.
+func TestReleaseDuringConfirmReportsConfirmed(t *testing.T) {
+	s := open(t)
+	ev := newEvent(t, s, ModeInventory, 1, 10)
+	c, _ := s.Claim(ctx, ev, "a", 1)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `UPDATE slots SET state='confirmed', expires_at=NULL WHERE claim_id=$1`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error)
+	go func() { _, err := s.Release(ctx, c.ID); done <- err }()
+	time.Sleep(300 * time.Millisecond) // let Release block on the row
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrAlreadyConfirmed) {
+		t.Fatalf("release returned %v for a confirmed slot", err)
+	}
+	if _, err := s.Release(ctx, c.ID); !errors.Is(err, ErrAlreadyConfirmed) {
+		t.Fatalf("retry returned %v", err)
+	}
+}
+
+// Without keepalives a vanished leader would keep its lock for hours.
+func TestServerDropsVanishedClients(t *testing.T) {
+	s := open(t)
+	for _, k := range []string{"tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_keepalives_count", "tcp_user_timeout"} {
+		var v string
+		var src string
+		if err := s.pool.QueryRow(ctx, `SELECT setting, source FROM pg_settings WHERE name=$1`, k).Scan(&v, &src); err != nil || src != "client" {
+			t.Errorf("%s=%s from %s (%v)", k, v, src, err)
+		}
+	}
+}
+
+func TestCapacityReductionRemovesAbandonedHolds(t *testing.T) {
+	s := open(t)
+	ev := newEvent(t, s, ModeInventory, 3, 10)
+	a, _ := s.Claim(ctx, ev, "a", 1)
+	s.Claim(ctx, ev, "b", 2)
+	s.expire(t, a.ID, time.Minute)
+	one := 1
+	if e, err := s.UpdateEvent(ctx, ev, Patch{Capacity: &one}); err != nil || e.Capacity != 1 {
+		t.Fatalf("%+v %v", e, err)
+	}
+	var user string
+	s.pool.QueryRow(ctx, `SELECT user_id FROM slots WHERE event_id=$1`, ev).Scan(&user)
+	if user != "b" {
+		t.Fatalf("kept slot of %q", user)
+	}
+}
+
+// Planner statistics of a new event say every slot is free; per-claim work must
+// still not grow with the number of held slots.
+func TestConfirmDoesNotScanHeldSlots(t *testing.T) {
+	s := open(t)
+	ev := newEvent(t, s, ModeInventory, 5000, 10)
+	s.exec(t, `ANALYZE slots`)
+	c, err := s.Claim(ctx, ev, "a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.exec(t, `UPDATE slots SET state='held', user_id='x'||id, claim_id=gen_random_uuid(), expires_at=now()+interval '1 hour'
+		WHERE event_id=$1 AND state='free'`, ev)
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	var plan string
+	rows, _ := conn.Query(ctx, `EXPLAIN SELECT 1 FROM slots WHERE id=1 AND claim_id=$1::uuid AND `+isHeld, c.ID)
+	for rows.Next() {
+		var line string
+		rows.Scan(&line)
+		plan += line + "\n"
+	}
+	if err := rows.Err(); err != nil || !strings.Contains(plan, "slots_pkey") {
+		t.Fatalf("%v\n%s", err, plan)
 	}
 }

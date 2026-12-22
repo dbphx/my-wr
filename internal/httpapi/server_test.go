@@ -230,3 +230,34 @@ func TestServesFromSnapshotWithoutPostgres(t *testing.T) {
 		e.want(404, "GET", fmt.Sprintf("/events/x%d/status", i), "", "", nil)
 	}
 }
+
+func TestCalledUserRejoinsWithoutPostgres(t *testing.T) {
+	e := setup(t, "inventory", 1)
+	e.join("a")
+	e.tick()
+	e.store.Close()
+	if _, n := e.join("a"); n != 1 {
+		t.Fatalf("number %v", n)
+	}
+}
+
+func TestLateConfirmTellsPartnerToRefund(t *testing.T) {
+	e := setup(t, "inventory", 1)
+	a, _ := e.join("a")
+	b, _ := e.join("b")
+	e.tick()
+	c := e.claim(200, a)
+	e.sql(`UPDATE slots SET expires_at=now()-interval '1 minute' WHERE event_id=$1`, e.ev)
+	e.sql(`UPDATE events SET serving=issued WHERE id=$1`, e.ev)
+	e.tick()
+	e.claim(200, b)
+	if out := e.want(409, "POST", "/claims/"+c["claim_id"].(string)+"/confirm", "", "partner", nil); out["error"] != "slot_lost" {
+		t.Fatal(out)
+	}
+}
+
+func TestLargestEventCanBeCreated(t *testing.T) {
+	e := setup(t, "session", 1)
+	e.want(201, "POST", "/admin/events", "", "admin", map[string]any{
+		"id": e.ev + "x", "mode": "session", "capacity": maxCapacity, "rate": 1, "hold_seconds": 1})
+}

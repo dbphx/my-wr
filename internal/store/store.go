@@ -64,6 +64,14 @@ func Open(ctx context.Context, url string, maxConns int32) (*Store, error) {
 	}
 	cfg.MaxConns = maxConns
 	cfg.ConnConfig.ConnectTimeout = 3 * time.Second
+	// Drop clients whose host vanished within seconds, so a lost leader's lock
+	// and unfinished transactions do not block everyone else.
+	for k, v := range map[string]string{
+		"tcp_keepalives_idle": "5", "tcp_keepalives_interval": "2", "tcp_keepalives_count": "3",
+		"tcp_user_timeout": "10000", "idle_in_transaction_session_timeout": "10000",
+	} {
+		cfg.ConnConfig.RuntimeParams[k] = v
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err

@@ -9,6 +9,12 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// isHeld is state='held' written so the planner cannot match it to the partial
+// index slots_expiry. With statistics from a freshly filled table it believes
+// that index is empty and scans every held slot instead of using the primary key.
+// slots.state is qualified because heartbeat joins events.
+const isHeld = `COALESCE(slots.state, '') = 'held'`
+
 // Claim is a ticket exchanged for a slot.
 type Claim struct {
 	ID        string
@@ -22,15 +28,24 @@ type Claim struct {
 func (s *Store) Claim(ctx context.Context, event, user string, no int64) (Claim, error) {
 	out := Claim{Event: event, User: user, State: SlotHeld}
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// One round trip; each statement still sees what committed before it ran.
+		var b pgx.Batch
 		// All claims of one user run one at a time.
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1 || '/' || $2, 0))`, event, user); err != nil {
+		b.Queue(`SELECT pg_advisory_xact_lock(hashtextextended($1 || '/' || $2, 0))`, event, user)
+		b.Queue(`SELECT mode, state, serving, hold_seconds FROM events WHERE id=$1`, event)
+		// Everything this user already has, locked so it cannot move under us.
+		b.Queue(`SELECT id, state, claim_id::text, expires_at, state='confirmed' OR expires_at > now()
+			FROM slots WHERE event_id=$1 AND user_id=$2 AND state<>'free' FOR UPDATE`, event, user)
+		b.Queue(`SELECT EXISTS (SELECT 1 FROM claims WHERE event_id=$1 AND ticket_no=$2)`, event, no)
+		res := tx.SendBatch(ctx, &b)
+		defer res.Close()
+		if _, err := res.Exec(); err != nil {
 			return err
 		}
 		var mode, state string
 		var serving int64
 		var hold int
-		err := tx.QueryRow(ctx, `SELECT mode, state, serving, hold_seconds FROM events WHERE id=$1`, event).
-			Scan(&mode, &state, &serving, &hold)
+		err := res.QueryRow().Scan(&mode, &state, &serving, &hold)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return ErrNotFound
@@ -42,22 +57,21 @@ func (s *Store) Claim(ctx context.Context, event, user string, no int64) (Claim,
 			return ErrNotCalled
 		}
 
-		// Everything this user already has, locked so it cannot move under us.
 		var slotID int64
 		var owned string
 		var expires *time.Time
 		var live bool
-		err = tx.QueryRow(ctx, `SELECT id, state, claim_id::text, expires_at, state='confirmed' OR expires_at > now()
-			FROM slots WHERE event_id=$1 AND user_id=$2 AND state<>'free' FOR UPDATE`, event, user).
-			Scan(&slotID, &state, &owned, &expires, &live)
+		err = res.QueryRow().Scan(&slotID, &state, &owned, &expires, &live)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
 		hasSlot := err == nil
 
-		var prior string
-		err = tx.QueryRow(ctx, `SELECT id::text FROM claims WHERE event_id=$1 AND ticket_no=$2`, event, no).Scan(&prior)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		var used bool
+		if err := res.QueryRow().Scan(&used); err != nil {
+			return err
+		}
+		if err := res.Close(); err != nil {
 			return err
 		}
 		if hasSlot && live {
@@ -67,7 +81,7 @@ func (s *Store) Claim(ctx context.Context, event, user string, no int64) (Claim,
 			out.ID, out.ExpiresAt = owned, *expires
 			return nil
 		}
-		if prior != "" {
+		if used {
 			return ErrExpired
 		}
 		if !hasSlot {
@@ -133,25 +147,27 @@ func (s *Store) TicketSpent(ctx context.Context, event string, no int64) (bool, 
 // nobody else has taken the slot.
 func (s *Store) Confirm(ctx context.Context, claimID string) (Claim, error) {
 	return s.change(ctx, claimID, ModeInventory,
-		`UPDATE slots SET state='confirmed', expires_at=NULL WHERE id=$1 AND claim_id=$2 AND state='held'
+		`UPDATE slots SET state='confirmed', expires_at=NULL WHERE id=$1 AND claim_id=$2 AND `+isHeld+`
 		 RETURNING expires_at`, SlotConfirmed)
 }
 
 // Heartbeat extends an unexpired session slot.
 func (s *Store) Heartbeat(ctx context.Context, claimID string) (Claim, error) {
 	return s.change(ctx, claimID, ModeSession,
-		`UPDATE slots s SET expires_at=now()+make_interval(secs=>e.hold_seconds) FROM events e
-		 WHERE s.id=$1 AND s.claim_id=$2 AND s.state='held' AND s.expires_at > now() AND e.id=s.event_id
-		 RETURNING s.expires_at`, SlotHeld)
+		`UPDATE slots SET expires_at=now()+make_interval(secs=>e.hold_seconds) FROM events e
+		 WHERE slots.id=$1 AND slots.claim_id=$2 AND `+isHeld+` AND slots.expires_at > now() AND e.id=slots.event_id
+		 RETURNING slots.expires_at`, SlotHeld)
 }
 
 // Release returns the slot early.
 func (s *Store) Release(ctx context.Context, claimID string) (Claim, error) {
 	return s.change(ctx, claimID, "",
-		`WITH c AS (UPDATE claims SET released=true WHERE id=$2 AND EXISTS
-			(SELECT 1 FROM slots WHERE id=$1 AND claim_id=$2 AND state='held'))
-		 UPDATE slots SET state='free', user_id=NULL, claim_id=NULL, expires_at=NULL
-		 WHERE id=$1 AND claim_id=$2 AND state='held' RETURNING expires_at`, SlotReleased)
+		// The claim is marked only from the result of the slot update: a separate
+		// check would use a snapshot taken before a concurrent confirm.
+		`WITH s AS (UPDATE slots SET state='free', user_id=NULL, claim_id=NULL, expires_at=NULL
+			WHERE id=$1 AND claim_id=$2 AND `+isHeld+` RETURNING id),
+		 c AS (UPDATE claims SET released=true WHERE id=$2 AND EXISTS (SELECT 1 FROM s))
+		 SELECT NULL::timestamptz FROM s`, SlotReleased)
 }
 
 // change runs one conditional slot update and explains why it did not apply.
@@ -190,10 +206,12 @@ func (s *Store) change(ctx context.Context, claimID, mode, update, result string
 			return err
 		}
 		switch {
-		case confirmed && result == SlotConfirmed, released && result == SlotReleased:
+		case confirmed && result == SlotConfirmed:
 			return nil
 		case confirmed:
 			return ErrAlreadyConfirmed
+		case released && result == SlotReleased:
+			return nil
 		}
 		return ErrExpired
 	})
