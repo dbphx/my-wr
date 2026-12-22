@@ -1,0 +1,397 @@
+// Package httpapi exposes the waiting room over HTTP.
+package httpapi
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/dbphx/my-wr/internal/metrics"
+	"github.com/dbphx/my-wr/internal/queue"
+	"github.com/dbphx/my-wr/internal/store"
+	"github.com/dbphx/my-wr/internal/token"
+)
+
+const (
+	maxBody        = 8 << 10
+	refreshEvery   = time.Second
+	requestTimeout = 3 * time.Second
+	claimWait      = time.Second
+
+	maxCapacity = 1_000_000
+	maxRate     = 10_000
+	maxHold     = 86_400
+)
+
+var eventID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
+type Config struct {
+	PartnerKey string // authenticates the main system
+	AdminKey   string
+	MaxClaims  int // claims processed at once; protects Postgres
+}
+
+type Server struct {
+	store  *store.Store
+	queue  *queue.Queue
+	tokens *token.Service
+	cfg    Config
+	mux    *http.ServeMux
+	claims chan struct{}
+	// events is refreshed in the background, so clients polling never reach Postgres.
+	events atomic.Pointer[map[string]store.Event]
+}
+
+func New(s *store.Store, q *queue.Queue, t *token.Service, cfg Config) *Server {
+	h := &Server{store: s, queue: q, tokens: t, cfg: cfg, mux: http.NewServeMux(), claims: make(chan struct{}, cfg.MaxClaims)}
+	h.handle("POST /events/{id}/tickets", h.join)
+	h.handle("GET /events/{id}/status", h.status)
+	h.handle("POST /events/{id}/claims", h.claim)
+	h.handle("POST /claims/{id}/confirm", h.partner(s.Confirm))
+	h.handle("POST /claims/{id}/heartbeat", h.partner(s.Heartbeat))
+	h.handle("POST /claims/{id}/release", h.partner(s.Release))
+	h.handle("POST /admin/events", h.createEvent)
+	h.handle("PATCH /admin/events/{id}", h.updateEvent)
+	h.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	h.mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		// Stale data is still useful; only an instance that never loaded any is not ready.
+		if h.events.Load() == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	h.mux.Handle("GET /metrics", promhttp.Handler())
+	return h
+}
+
+func (h *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }
+
+// Refresh reloads the event snapshot. On error the previous one stays.
+func (h *Server) Refresh(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	events, err := h.store.Snapshot(ctx)
+	if err != nil {
+		metrics.SnapshotErrors.Inc()
+		return err
+	}
+	h.events.Store(&events)
+	return nil
+}
+
+// Run keeps the snapshot fresh until ctx ends.
+func (h *Server) Run(ctx context.Context) {
+	t := time.NewTicker(refreshEvery)
+	defer t.Stop()
+	for {
+		if err := h.Refresh(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("snapshot", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// apiError is a response the client can act on.
+type apiError struct {
+	code  int
+	name  string
+	retry int // seconds, sent as Retry-After when set
+	extra map[string]any
+}
+
+func (e *apiError) Error() string { return e.name }
+
+var (
+	errUnauthorized = &apiError{code: 401, name: "unauthorized"}
+	errBusy         = &apiError{code: 503, name: "busy", retry: 2}
+)
+
+func badRequest(why string) error { return &apiError{code: 400, name: "bad_request: " + why} }
+
+var known = []struct {
+	err  error
+	resp *apiError
+}{
+	{store.ErrNotFound, &apiError{code: 404, name: "not_found"}},
+	{store.ErrExists, &apiError{code: 409, name: "already_exists"}},
+	{store.ErrNotCalled, &apiError{code: 409, name: "not_called", retry: 2}},
+	{store.ErrNotOpen, &apiError{code: 409, name: "not_open"}},
+	{store.ErrNoSlot, &apiError{code: 409, name: "no_slot", retry: 2}},
+	{store.ErrSoldOut, &apiError{code: 410, name: "sold_out"}},
+	{store.ErrExpired, &apiError{code: 410, name: "claim_expired"}},
+	{store.ErrAlreadyConfirmed, &apiError{code: 409, name: "already_confirmed"}},
+	{store.ErrWrongMode, &apiError{code: 409, name: "wrong_mode"}},
+	{store.ErrBadTransition, &apiError{code: 409, name: "bad_transition"}},
+	{queue.ErrRecovering, &apiError{code: 503, name: "recovering", retry: 2}},
+	{queue.ErrExhausted, &apiError{code: 503, name: "recovering", retry: 2}},
+	{queue.ErrOverloaded, errBusy},
+	{queue.ErrClosed, errBusy},
+}
+
+func toAPIError(err error) *apiError {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae
+	}
+	var ce *store.CapacityError
+	if errors.As(err, &ce) {
+		return &apiError{code: 409, name: "capacity_in_use", extra: map[string]any{"min_capacity": ce.Min}}
+	}
+	for _, k := range known {
+		if errors.Is(err, k.err) {
+			return k.resp
+		}
+	}
+	return nil
+}
+
+type handler func(r *http.Request) (code int, body any, err error)
+
+func (h *Server) handle(pattern string, fn handler) {
+	h.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+		defer cancel()
+		r = r.WithContext(ctx)
+		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		code, body, err := fn(r)
+		w.Header().Set("Cache-Control", "no-store")
+		if err != nil {
+			ae := toAPIError(err)
+			if ae == nil {
+				// Dependencies fail here; tell clients to come back rather than give up.
+				if r.Context().Err() == nil {
+					slog.Error("request", "route", pattern, "err", err)
+				}
+				ae = &apiError{code: 503, name: "unavailable", retry: 2}
+			}
+			if ae.retry > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(ae.retry))
+			}
+			out := map[string]any{"error": ae.name}
+			for k, v := range ae.extra {
+				out[k] = v
+			}
+			code, body = ae.code, out
+		} else if r.Method == http.MethodGet {
+			w.Header().Set("Cache-Control", "public, max-age=1")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		json.NewEncoder(w).Encode(body)
+		metrics.Requests.WithLabelValues(pattern, strconv.Itoa(code)).Observe(time.Since(start).Seconds())
+	})
+}
+
+func (h *Server) event(r *http.Request) (store.Event, error) {
+	events := h.events.Load()
+	if events == nil {
+		return store.Event{}, errBusy
+	}
+	e, ok := (*events)[r.PathValue("id")]
+	if !ok {
+		return e, store.ErrNotFound
+	}
+	return e, nil
+}
+
+func decode(r *http.Request, into any) error {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if err := d.Decode(into); err != nil {
+		return badRequest("invalid JSON body")
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return badRequest("unexpected data after JSON body")
+	}
+	return nil
+}
+
+func allowed(r *http.Request, key string) bool {
+	return key != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-API-Key")), []byte(key)) == 1
+}
+
+func (h *Server) join(r *http.Request) (int, any, error) {
+	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		return 0, nil, errUnauthorized
+	}
+	user, err := h.tokens.VerifyUser(raw)
+	if err != nil {
+		return 0, nil, errUnauthorized
+	}
+	e, err := h.event(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	if e.State == store.StateScheduled || e.State == store.StateClosed {
+		return 0, nil, store.ErrNotOpen
+	}
+	no, err := h.queue.Join(r.Context(), e.ID, user, 0)
+	if err != nil {
+		return 0, nil, err
+	}
+	if no <= e.Serving {
+		// Someone whose slot ran out starts again at the back of the queue.
+		spent, err := h.store.TicketSpent(r.Context(), e.ID, no)
+		if err != nil {
+			return 0, nil, err
+		}
+		if spent {
+			if no, err = h.queue.Join(r.Context(), e.ID, user, no); err != nil {
+				return 0, nil, err
+			}
+		}
+	}
+	ticket, err := h.tokens.SignTicket(e.ID, user, no)
+	return http.StatusOK, map[string]any{"ticket": ticket, "number": no}, err
+}
+
+func (h *Server) status(r *http.Request) (int, any, error) {
+	e, err := h.event(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	return http.StatusOK, map[string]any{
+		"state": e.State, "serving": e.Serving, "rate": e.Rate, "gaps": e.Gaps, "sold_out": e.SoldOut,
+		"poll_after": map[string]int{"min_seconds": 2, "max_seconds": 30},
+	}, nil
+}
+
+func (h *Server) claim(r *http.Request) (int, any, error) {
+	var body struct {
+		Ticket string `json:"ticket"`
+	}
+	if err := decode(r, &body); err != nil {
+		return 0, nil, err
+	}
+	e, err := h.event(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	t, err := h.tokens.ParseTicket(body.Ticket)
+	if err != nil || t.Event != e.ID {
+		return 0, nil, errUnauthorized
+	}
+	if t.No > e.Serving {
+		return 0, nil, store.ErrNotCalled
+	}
+	wait := time.NewTimer(claimWait)
+	defer wait.Stop()
+	select {
+	case h.claims <- struct{}{}:
+		defer func() { <-h.claims }()
+	case <-wait.C:
+		return 0, nil, errBusy
+	case <-r.Context().Done():
+		return 0, nil, r.Context().Err()
+	}
+	c, err := h.store.Claim(r.Context(), e.ID, t.User, t.No)
+	if err != nil {
+		return 0, nil, err
+	}
+	return h.claimBody(c)
+}
+
+func (h *Server) claimBody(c store.Claim) (int, any, error) {
+	out := map[string]any{"claim_id": c.ID, "state": c.State}
+	if c.State == store.SlotHeld {
+		pass, err := h.tokens.SignPass(c.Event, c.User, c.ID, c.ExpiresAt)
+		if err != nil {
+			return 0, nil, err
+		}
+		out["pass"], out["expires_at"] = pass, c.ExpiresAt
+	}
+	return http.StatusOK, out, nil
+}
+
+func (h *Server) partner(op func(context.Context, string) (store.Claim, error)) handler {
+	return func(r *http.Request) (int, any, error) {
+		if !allowed(r, h.cfg.PartnerKey) {
+			return 0, nil, errUnauthorized
+		}
+		c, err := op(r.Context(), r.PathValue("id"))
+		if err != nil {
+			return 0, nil, err
+		}
+		return h.claimBody(c)
+	}
+}
+
+func (h *Server) createEvent(r *http.Request) (int, any, error) {
+	if !allowed(r, h.cfg.AdminKey) {
+		return 0, nil, errUnauthorized
+	}
+	var e store.NewEvent
+	if err := decode(r, &e); err != nil {
+		return 0, nil, err
+	}
+	if !eventID.MatchString(e.ID) {
+		return 0, nil, badRequest("id must match " + eventID.String())
+	}
+	if e.Mode != store.ModeInventory && e.Mode != store.ModeSession {
+		return 0, nil, badRequest("mode must be inventory or session")
+	}
+	if err := checkLimits(&e.Capacity, &e.Rate, &e.HoldSeconds); err != nil {
+		return 0, nil, err
+	}
+	if err := h.store.CreateEvent(r.Context(), e); err != nil {
+		return 0, nil, err
+	}
+	h.Refresh(r.Context())
+	return http.StatusCreated, map[string]any{"id": e.ID, "state": store.StateScheduled}, nil
+}
+
+func (h *Server) updateEvent(r *http.Request) (int, any, error) {
+	if !allowed(r, h.cfg.AdminKey) {
+		return 0, nil, errUnauthorized
+	}
+	var p store.Patch
+	if err := decode(r, &p); err != nil {
+		return 0, nil, err
+	}
+	if p.State != nil {
+		switch *p.State {
+		case store.StateScheduled, store.StateQueueing, store.StateOpen, store.StatePaused, store.StateClosed:
+		default:
+			return 0, nil, badRequest("unknown state")
+		}
+	}
+	if err := checkLimits(p.Capacity, p.Rate, p.HoldSeconds); err != nil {
+		return 0, nil, err
+	}
+	e, err := h.store.UpdateEvent(r.Context(), r.PathValue("id"), p)
+	if err != nil {
+		return 0, nil, err
+	}
+	h.Refresh(r.Context())
+	return http.StatusOK, e, nil
+}
+
+func checkLimits(capacity, rate, hold *int) error {
+	switch {
+	case capacity != nil && (*capacity < 0 || *capacity > maxCapacity):
+		return badRequest("capacity must be 0 to " + strconv.Itoa(maxCapacity))
+	case rate != nil && (*rate < 1 || *rate > maxRate):
+		return badRequest("rate must be 1 to " + strconv.Itoa(maxRate))
+	case hold != nil && (*hold < 1 || *hold > maxHold):
+		return badRequest("hold_seconds must be 1 to " + strconv.Itoa(maxHold))
+	}
+	return nil
+}

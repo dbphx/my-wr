@@ -18,7 +18,7 @@ var ctx = context.Background()
 
 func setup(t *testing.T) (*store.Store, *queue.Queue, *redis.Client, string) {
 	t.Helper()
-	s, err := store.Open(ctx, testenv.Must(t, "TEST_DATABASE_URL"), 10)
+	s, err := store.Open(ctx, testenv.Database(t, "wr_controller"), 10)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,7 +16,7 @@ var ctx = context.Background()
 
 func open(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(ctx, testenv.Must(t, "TEST_DATABASE_URL"), 40)
+	s, err := Open(ctx, testenv.Database(t, "wr_store"), 40)
 	if err != nil {
 		t.Fatal(err)
 	}
