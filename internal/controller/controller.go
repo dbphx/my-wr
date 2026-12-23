@@ -229,5 +229,11 @@ func (c *Controller) advance(ctx context.Context, e store.Event) error {
 		waiting -= max(0, g.To-max(g.From, serving))
 	}
 	metrics.Waiting.WithLabelValues(e.ID).Set(float64(max(0, waiting)))
-	return c.store.Progress(ctx, e.ID, e.Epoch, e.Issued, serving)
+	if err := c.store.Progress(ctx, e.ID, e.Epoch, e.Issued, serving); err != nil {
+		return err
+	}
+	// Only a committed number may be shown to anyone.
+	rctx, cancel := context.WithTimeout(ctx, tickTimeout/6)
+	defer cancel()
+	return c.queue.PublishCursor(rctx, e.ID, serving)
 }

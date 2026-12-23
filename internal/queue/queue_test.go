@@ -182,3 +182,20 @@ func TestDoubleFailoverNeverDuplicates(t *testing.T) {
 	}
 	joinMany(t, qa, ev, "after", 50, seen)
 }
+
+func TestCursorNeverGoesBack(t *testing.T) {
+	q := New(client(t, "TEST_REDIS_A"), 0)
+	defer q.Close()
+	ev := testenv.EventID()
+	if n, err := q.Cursor(ctx, ev); err != nil || n != 0 {
+		t.Fatalf("missing cursor: %d %v", n, err)
+	}
+	for _, step := range []struct{ set, want int64 }{{5, 5}, {3_000_000_123, 3_000_000_123}, {7, 3_000_000_123}} {
+		if err := q.PublishCursor(ctx, ev, step.set); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := q.Cursor(ctx, ev); err != nil || n != step.want {
+			t.Fatalf("after %d: %d %v, want %d", step.set, n, err, step.want)
+		}
+	}
+}

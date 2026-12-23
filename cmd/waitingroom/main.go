@@ -31,7 +31,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: waitingroom api|controller|migrate|keygen")
+		fmt.Fprintln(os.Stderr, "usage: waitingroom api|controller|migrate|keygen|pubkey")
 		os.Exit(2)
 	}
 	if err := run(ctx, os.Args[1]); err != nil {
@@ -48,6 +48,13 @@ func run(ctx context.Context, cmd string) error {
 			return err
 		}
 		fmt.Printf("seed=%s\npublic=%s\n", base64.StdEncoding.EncodeToString(priv.Seed()), base64.StdEncoding.EncodeToString(pub))
+		return nil
+	case "pubkey": // what others need to verify tickets and passes
+		seed, err := base64.StdEncoding.DecodeString(os.Getenv("WR_SIGNING_SEED"))
+		if err != nil || len(seed) != ed25519.SeedSize {
+			return errors.New("WR_SIGNING_SEED must be a base64 seed from keygen")
+		}
+		fmt.Println(base64.StdEncoding.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)))
 		return nil
 	case "api", "controller", "migrate":
 	default:

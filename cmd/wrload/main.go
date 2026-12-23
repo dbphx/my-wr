@@ -25,6 +25,7 @@ import (
 
 var (
 	base     = flag.String("url", "http://127.0.0.1:8088", "base URL, or several separated by commas")
+	adminURL = flag.String("admin-url", "", "base URL for admin and main-system calls; defaults to -url")
 	users    = flag.Int("users", 20000, "people joining")
 	capacity = flag.Int("capacity", 1000, "slots")
 	rate     = flag.Int("rate", 1000, "numbers called per second")
@@ -66,6 +67,9 @@ func call(ctx context.Context, method, path, header, value string, body any) (in
 	var out reply
 	b, _ := json.Marshal(body)
 	url := targets[next.Add(1)%uint64(len(targets))] + path
+	if *adminURL != "" && !strings.HasPrefix(path, "/events/") {
+		url = *adminURL + path
+	}
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(b))
 	if err != nil {
 		return 0, out, err

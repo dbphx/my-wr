@@ -261,3 +261,22 @@ func TestLargestEventCanBeCreated(t *testing.T) {
 	e.want(201, "POST", "/admin/events", "", "admin", map[string]any{
 		"id": e.ev + "x", "mode": "session", "capacity": maxCapacity, "rate": 1, "hold_seconds": 1})
 }
+
+func TestStatusReadsCursorFromRedis(t *testing.T) {
+	e := setup(t, "inventory", 1)
+	serving := func() any { return e.want(200, "GET", "/events/"+e.ev+"/status", "", "", nil)["serving"] }
+	if err := e.h.queue.PublishCursor(ctx, e.ev, 9); err != nil {
+		t.Fatal(err)
+	}
+	if got := serving(); got != 9.0 { // the Postgres snapshot still says 0
+		t.Fatalf("serving %v", got)
+	}
+	// A Redis that lost its data must not send the queue backwards.
+	e.sql(`UPDATE events SET ceiling=50, issued=50, serving=20 WHERE id=$1`, e.ev)
+	if err := e.h.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := serving(); got != 20.0 {
+		t.Fatalf("serving %v", got)
+	}
+}

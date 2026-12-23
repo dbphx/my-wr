@@ -53,11 +53,13 @@ type Server struct {
 	claims chan struct{}
 	lookup chan struct{}
 	// events is refreshed in the background, so clients polling never reach Postgres.
-	events atomic.Pointer[map[string]store.Event]
+	events  atomic.Pointer[map[string]store.Event]
+	cursors cursors
 }
 
 func New(s *store.Store, q *queue.Queue, t *token.Service, cfg Config) *Server {
 	h := &Server{store: s, queue: q, tokens: t, cfg: cfg, mux: http.NewServeMux(), claims: make(chan struct{}, cfg.MaxClaims), lookup: make(chan struct{}, max(1, cfg.MaxClaims/4))}
+	h.cursors = cursors{read: q.Cursor, last: map[string]cursor{}}
 	h.handle("POST /events/{id}/tickets", h.join)
 	h.handle("GET /events/{id}/status", h.status)
 	h.handle("POST /events/{id}/claims", h.claim)
@@ -98,6 +100,7 @@ func (h *Server) Refresh(ctx context.Context) error {
 		return err
 	}
 	h.events.Store(&events)
+	h.cursors.keep(events)
 	return nil
 }
 
@@ -294,7 +297,7 @@ func (h *Server) status(r *http.Request) (int, any, error) {
 		return 0, nil, err
 	}
 	return http.StatusOK, map[string]any{
-		"state": e.State, "serving": e.Serving, "rate": e.Rate, "gaps": e.Gaps, "sold_out": e.SoldOut,
+		"state": e.State, "serving": h.cursors.serving(e), "rate": e.Rate, "gaps": e.Gaps, "sold_out": e.SoldOut,
 		"poll_after": map[string]int{"min_seconds": 2, "max_seconds": 30},
 	}, nil
 }
@@ -314,7 +317,7 @@ func (h *Server) claim(r *http.Request) (int, any, error) {
 	if err != nil || t.Event != e.ID {
 		return 0, nil, errUnauthorized
 	}
-	if t.No > e.Serving {
+	if t.No > h.cursors.serving(e) {
 		return 0, nil, store.ErrNotCalled
 	}
 	wait := time.NewTimer(claimWait)

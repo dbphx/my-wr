@@ -158,3 +158,20 @@ func TestSingleLeader(t *testing.T) {
 	}
 	t.Fatal("leadership not handed over")
 }
+
+func TestTickPublishesCursor(t *testing.T) {
+	s, q, r, ev := setup(t)
+	c := New(s, q, Config{Block: 20, Window: 10 * time.Second})
+	c.mustTick(t, s, ev)
+	join(t, q, ev, 0, 5)
+	setState(t, s, ev, store.StateOpen)
+	c.mustTick(t, s, ev)
+	if n, err := q.Cursor(ctx, ev); err != nil || n != 3 {
+		t.Fatalf("%d %v", n, err)
+	}
+	r.Del(ctx, "wr:{"+ev+"}:cursor") // rebuilt from Postgres
+	c.mustTick(t, s, ev)
+	if n, _ := q.Cursor(ctx, ev); n != 3 {
+		t.Fatalf("cursor not restored: %d", n)
+	}
+}

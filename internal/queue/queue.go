@@ -27,6 +27,8 @@ var (
 	extendScript string
 	//go:embed meta.lua
 	metaScript string
+	//go:embed cursor.lua
+	cursorScript string
 
 	ErrRecovering = errors.New("queue is recovering")
 	ErrExhausted  = errors.New("reserved numbers are used up")
@@ -62,8 +64,9 @@ func New(client redis.UniversalClient, waitReplicas int) *Queue {
 	return &Queue{client: client, replicas: waitReplicas, batchers: map[string]*batcher{}, OnReplicationLag: func() {}}
 }
 
-func metaKey(event string) string  { return "wr:{" + event + "}:meta" }
-func usersKey(event string) string { return "wr:{" + event + "}:users" }
+func metaKey(event string) string   { return "wr:{" + event + "}:meta" }
+func usersKey(event string) string  { return "wr:{" + event + "}:users" }
+func cursorKey(event string) string { return "wr:{" + event + "}:cursor" }
 
 func (q *Queue) Ping(ctx context.Context) error { return q.client.Ping(ctx).Err() }
 
@@ -104,6 +107,21 @@ func (q *Queue) Touch(ctx context.Context, event string) error {
 	pipe.Expire(ctx, usersKey(event), keyTTL)
 	_, err = pipe.Exec(ctx)
 	return err
+}
+
+// PublishCursor copies the highest called number for cheap reads. The original
+// is in Postgres, so a copy that is lost or behind is harmless.
+func (q *Queue) PublishCursor(ctx context.Context, event string, serving int64) error {
+	return q.client.Eval(ctx, cursorScript, []string{cursorKey(event)}, serving, int(keyTTL.Seconds())).Err()
+}
+
+// Cursor returns the published number, or 0 when there is none.
+func (q *Queue) Cursor(ctx context.Context, event string) (int64, error) {
+	n, err := q.client.Get(ctx, cursorKey(event)).Int64()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	return n, err
 }
 
 // eval runs a script exactly once, on the node owning the event. It bypasses
