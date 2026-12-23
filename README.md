@@ -43,6 +43,8 @@ make chaos-worker  # thử sự cố, khách đi qua Worker
 
 Khi deploy thật: đặt `ORIGIN` và `TICKET_PUBLIC_KEY` (lấy bằng `waitingroom pubkey`), và chỉ cho Worker truy cập API (ví dụ Cloudflare Tunnel); nếu không, khách có thể bỏ qua Worker. Cloudflare tính phí theo số yêu cầu kể cả khi trả từ bộ nhớ, nên hãy ước tính chi phí hỏi lượt trước một đợt lớn.
 
+Nên dùng Nginx hay Worker: xem [bảng so sánh](docs/so-sanh-nginx-worker.md), đo lại bằng `make compare`.
+
 ## Luồng tích hợp
 
 1. Quản trị tạo sự kiện rồi đổi `state` sang `queueing` (chỉ lấy số) hoặc `open`:

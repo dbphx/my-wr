@@ -32,6 +32,8 @@ var (
 	arrive   = flag.Duration("arrive", 0, "spread arrivals over this time; 0 means as fast as -workers allow")
 	workers  = flag.Int("workers", 500, "concurrent connections")
 	statusT  = flag.Duration("status", 0, "also measure status polling for this long")
+	early    = flag.Bool("impatient", false, "everyone also tries to claim once before being called")
+	lag      = flag.Bool("lag", false, "measure how far the shown cursor trails the API; needs -admin-url")
 	joinOnly = flag.Bool("join-only", false, "stop after everyone has a number")
 	timeout  = flag.Duration("timeout", 90*time.Second, "give up after")
 
@@ -102,6 +104,52 @@ func retry(ctx context.Context, method, path, header, value string, body any) (i
 		}
 		retries.Add(1)
 		time.Sleep(200*time.Millisecond + rand.N(300*time.Millisecond))
+	}
+}
+
+// watchLag compares when the API and the public URL first show each cursor.
+// The returned function stops watching and reports the delay.
+func watchLag(ctx context.Context, ev string) func() *latencies {
+	ctx, cancel := context.WithCancel(ctx)
+	type seen struct {
+		n  int64
+		at time.Time
+	}
+	watch := func(base, header string, out *[]seen) {
+		for ctx.Err() == nil {
+			req, _ := http.NewRequestWithContext(ctx, "GET", base+"/events/"+ev+"/status", nil)
+			if header != "" {
+				req.Header.Set(header, "1") // skips the nginx cache
+			}
+			if res, err := client.Do(req); err == nil {
+				var r reply
+				json.NewDecoder(res.Body).Decode(&r)
+				res.Body.Close()
+				if k := len(*out); r.Serving > 0 && (k == 0 || r.Serving > (*out)[k-1].n) {
+					*out = append(*out, seen{r.Serving, time.Now()})
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	var origin, edge []seen
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); watch(*adminURL, "X-WR-Edge", &origin) }()
+	go func() { defer wg.Done(); watch(targets[0], "", &edge) }()
+	return func() *latencies {
+		cancel()
+		wg.Wait()
+		var l latencies
+		for _, o := range origin {
+			for _, e := range edge {
+				if e.n >= o.n {
+					l.add(max(0, e.at.Sub(o.at)))
+					break
+				}
+			}
+		}
+		return &l
 	}
 }
 
@@ -270,6 +318,22 @@ func run() error {
 	} else {
 		took := each(*users, func(i int) { join(i) })
 		fmt.Printf("join:   %d in %v = %.0f/s, %v\n", joined.Load(), took.Round(time.Millisecond), float64(joined.Load())/took.Seconds(), &joinLat)
+		if *early {
+			var lat latencies
+			var blocked atomic.Int64
+			took := each(*users, func(i int) {
+				s := time.Now()
+				if code, out, err := call(ctx, "POST", "/events/"+ev+"/claims", "", "", map[string]any{"ticket": tickets[i].Ticket}); err == nil && code == 409 && out.Error == "not_called" {
+					blocked.Add(1)
+					lat.add(time.Since(s))
+				}
+			})
+			fmt.Printf("early:  %d turned away in %v = %.0f/s, %v\n", blocked.Load(), took.Round(time.Millisecond), float64(blocked.Load())/took.Seconds(), &lat)
+		}
+		if *lag {
+			stop := watchLag(ctx, ev)
+			defer func() { fmt.Printf("lag:    %v\n", stop()) }()
+		}
 		if !*joinOnly {
 			if err := setState("open"); err != nil {
 				return err

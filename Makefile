@@ -31,3 +31,7 @@ worker-test:
 	cd worker && npm ci && npm test
 chaos-worker:
 	WRLOAD_ARGS="-url http://127.0.0.1:8787 -admin-url http://127.0.0.1:8088" ./scripts/chaos.sh
+
+.PHONY: compare
+compare:
+	./scripts/compare.sh
