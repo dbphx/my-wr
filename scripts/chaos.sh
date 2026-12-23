@@ -9,7 +9,9 @@ restore() { dc start redis-1 redis-2 api-1 controller-1 controller-2 >/dev/null 
 trap restore EXIT
 
 go build -o bin/wrload ./cmd/wrload
-./bin/wrload -users "${USERS:-8000}" -capacity "${CAPACITY:-1500}" -rate 100 -arrive 35s -timeout 100s & load=$!
+# WRLOAD_ARGS="-url http://127.0.0.1:8787 -admin-url http://127.0.0.1:8088" goes through the Worker.
+# shellcheck disable=SC2086
+./bin/wrload ${WRLOAD_ARGS:-} -users "${USERS:-8000}" -capacity "${CAPACITY:-1500}" -rate 100 -arrive 35s -timeout 100s & load=$!
 sleep 10
 master=$(dc exec -T sentinel-1 redis-cli -p 26379 sentinel get-master-addr-by-name wr | head -1 | tr -d '\r')
 [ "$master" = 10.213.7.11 ] && node=redis-1 || node=redis-2

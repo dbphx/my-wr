@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "waiting-room",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": { "bindings": [{ "name": "CURSOR", "class_name": "CursorHolder" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CursorHolder"] }],
+  // Local values. TICKET_PUBLIC_KEY comes from `waitingroom pubkey`.
+  "vars": { "ORIGIN": "http://127.0.0.1:8088", "TICKET_PUBLIC_KEY": "" },
+  "dev": { "port": 8787 }
+}

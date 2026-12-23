@@ -23,3 +23,11 @@ load:
 	set -a; . ./.env; set +a; go run ./cmd/wrload -users 100000 -capacity 10000 -rate 5000 -status 10s
 chaos:
 	./scripts/chaos.sh
+
+.PHONY: worker worker-test chaos-worker
+worker:
+	./scripts/worker.sh
+worker-test:
+	cd worker && npm ci && npm test
+chaos-worker:
+	WRLOAD_ARGS="-url http://127.0.0.1:8787 -admin-url http://127.0.0.1:8088" ./scripts/chaos.sh
