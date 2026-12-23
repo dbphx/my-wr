@@ -158,18 +158,24 @@ func (c *Controller) pacer(id string) *Pacer {
 }
 
 func (c *Controller) tickEvent(ctx context.Context, e store.Event) error {
-	// Numbers already issued are still called when Redis is unavailable, so
-	// Redis gets a short share of the tick.
-	rctx, cancel := context.WithTimeout(ctx, tickTimeout/3)
-	e, redisErr := c.syncRedis(rctx, e)
-	cancel()
+	// Numbers already issued are still called when Redis is unavailable.
+	e, redisErr := c.syncRedis(ctx, e)
 	return errors.Join(redisErr, c.advance(ctx, e))
+}
+
+// redisCtx bounds one step on Redis so that a dead server leaves time to call
+// numbers. Postgres work is not counted: a slow commit must not use up the time
+// for installing the range it just reserved.
+func redisCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, tickTimeout/3)
 }
 
 // syncRedis makes sure Redis owns a range with room and returns the event with
 // the latest issued number.
 func (c *Controller) syncRedis(ctx context.Context, e store.Event) (store.Event, error) {
-	m, err := c.queue.Meta(ctx, e.ID)
+	mctx, cancel := redisCtx(ctx)
+	defer cancel()
+	m, err := c.queue.Meta(mctx, e.ID)
 	if err != nil {
 		return e, err
 	}
@@ -186,11 +192,13 @@ func (c *Controller) syncRedis(ctx context.Context, e store.Event) (store.Event,
 		}
 		e = fresh
 		// On failure the next tick reserves another range; never retry this one.
-		if err := c.queue.Install(ctx, e.ID, ep.Epoch, ep.Base, ep.Ceiling); err != nil {
+		ictx, cancel := redisCtx(ctx)
+		defer cancel()
+		if err := c.queue.Install(ictx, e.ID, ep.Epoch, ep.Base, ep.Ceiling); err != nil {
 			return e, err
 		}
 		metrics.Recoveries.WithLabelValues(e.ID).Inc()
-		return e, c.queue.Touch(ctx, e.ID)
+		return e, c.queue.Touch(ictx, e.ID)
 	}
 	e.Issued = max(e.Issued, m.Seq)
 	if e.Ceiling-m.Seq < c.cfg.Block/2 {
@@ -200,13 +208,15 @@ func (c *Controller) syncRedis(ctx context.Context, e store.Event) (store.Event,
 		}
 		e.Ceiling = ceiling
 	}
+	xctx, cancel := redisCtx(ctx)
+	defer cancel()
 	if m.Ceiling < e.Ceiling {
-		if err := c.queue.Extend(ctx, e.ID, e.Epoch, e.Ceiling); err != nil {
+		if err := c.queue.Extend(xctx, e.ID, e.Epoch, e.Ceiling); err != nil {
 			return e, err
 		}
 	}
 	metrics.Headroom.WithLabelValues(e.ID).Set(float64(e.Ceiling - m.Seq))
-	return e, c.queue.Touch(ctx, e.ID)
+	return e, c.queue.Touch(xctx, e.ID)
 }
 
 func (c *Controller) advance(ctx context.Context, e store.Event) error {

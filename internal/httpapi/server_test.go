@@ -55,8 +55,15 @@ func setup(t *testing.T, mode string, capacity int) *env {
 		"id": e.ev, "mode": mode, "capacity": capacity, "rate": 100, "hold_seconds": 60})
 	e.want(200, "PATCH", "/admin/events/"+e.ev, "", "admin", map[string]any{"state": "open"})
 	t.Cleanup(func() { c := store.StateClosed; s.UpdateEvent(ctx, e.ev, store.Patch{State: &c}) })
-	e.tick()
-	return e
+	// A busy machine can push the first installation to a later tick.
+	for range 10 {
+		e.tick()
+		if m, err := q.Meta(ctx, e.ev); err == nil && m.Valid {
+			return e
+		}
+	}
+	t.Fatal("queue never became ready")
+	return nil
 }
 
 func (e *env) tick() {
