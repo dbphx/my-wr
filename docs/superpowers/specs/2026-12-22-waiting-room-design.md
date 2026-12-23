@@ -90,6 +90,10 @@ Mỗi giây, controller tăng `serving` thêm:
 
 Con số này không vượt số lớn nhất đã cấp. `serving` ghi Postgres trước rồi mới công bố, nên không lùi. Khoảng số có thể hở do phục hồi được nhảy qua một lần khi gọi tới đó; người thật sự giữ vé trong khoảng này được gọi cùng lúc, `WAIT` giữ nhóm này nhỏ. `status` kèm danh sách khoảng hở để client hiển thị đúng số người phía trước. Gọi dư không gây cấp lố vì giới hạn cứng nằm ở bước nhận slot.
 
+### Worker ở biên (bổ sung 2026-12-23)
+
+Controller ghi `serving` vào Postgres rồi chép sang Redis làm cursor; API đọc cursor từ Redis và lấy giá trị lớn hơn giữa nó và bản Postgres. Worker trả cursor từ bộ nhớ trong 1 giây và chặn vé chưa tới lượt. Một Durable Object gộp các lượt hỏi để API nhận khoảng một lượt mỗi giây cho mỗi sự kiện. Object này không giữ dữ liệu gốc nên khởi động lại ở đâu cũng được. Worker chỉ giảm tải; giới hạn cứng vẫn ở Postgres.
+
 ## 7. Nhận slot
 
 Bảng chính:

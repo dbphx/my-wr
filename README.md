@@ -19,6 +19,30 @@ make test    # test tích hợp với Postgres và Redis thật
 make down
 ```
 
+## Worker (Cloudflare)
+
+`worker/` đứng trước API và giữ một con số cho mỗi sự kiện: cursor, tức số lớn nhất đã được gọi.
+
+```
+khách ──> Worker ──> CursorHolder ──khoảng 1 lần/giây──> API ──> Redis (cursor)
+            │
+            └─ vé có số <= cursor ──> API ──> Postgres (giữ suất)
+```
+
+- **Hỏi lượt:** trả từ bộ nhớ của Worker. `CursorHolder` (Durable Object) gộp mọi lượt hỏi, nên API nhận khoảng một lượt mỗi giây cho mỗi sự kiện, không phụ thuộc số khách.
+- **Nhận suất:** Worker kiểm tra chữ ký vé và chặn người chưa tới lượt.
+- **API lỗi:** Worker giữ cursor cũ. Cursor không bao giờ lùi.
+- `/admin` và `/claims/{id}/...` không đi qua Worker; hệ thống chính gọi thẳng API.
+
+```sh
+make up            # cụm phía sau
+make worker        # Worker tại http://127.0.0.1:8787, không cần tài khoản Cloudflare
+make worker-test   # chạy trong workerd, runtime của Cloudflare
+make chaos-worker  # thử sự cố, khách đi qua Worker
+```
+
+Khi deploy thật: đặt `ORIGIN` và `TICKET_PUBLIC_KEY` (lấy bằng `waitingroom pubkey`), và chỉ cho Worker truy cập API (ví dụ Cloudflare Tunnel); nếu không, khách có thể bỏ qua Worker. Cloudflare tính phí theo số yêu cầu kể cả khi trả từ bộ nhớ, nên hãy ước tính chi phí hỏi lượt trước một đợt lớn.
+
 ## Luồng tích hợp
 
 1. Quản trị tạo sự kiện rồi đổi `state` sang `queueing` (chỉ lấy số) hoặc `open`:
@@ -77,8 +101,11 @@ Các mục tiêu **chưa được chứng minh**: cần đo trên hạ tầng th
 
 Thử sự cố: 8.000 người, 1.500 suất, giết Redis master, controller leader và một API: 0 số trùng, bán đúng 1.500.
 
+Qua Worker giả lập, 20.000 người và 2.000 suất: bán đúng 2.000, 0 số trùng, API nhận 36 lượt hỏi trạng thái trong 45 giây. `wrangler dev` chỉ đạt khoảng 900 yêu cầu/giây nên không nói lên tốc độ của Cloudflare thật.
+
 ## Giới hạn đã biết
 
+- Worker mới chạy giả lập trên máy, chưa deploy lên Cloudflare.
 - Redis Cluster có trong code nhưng chưa được kiểm thử; Sentinel thì đã.
 - Một sự kiện nằm trên một Redis shard.
 - Một Redis chậm làm chậm nhịp gọi số của các sự kiện khác.
