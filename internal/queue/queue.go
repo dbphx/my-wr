@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -45,23 +44,22 @@ type Meta struct {
 }
 
 type Queue struct {
+	*Batcher
 	client   redis.UniversalClient
 	replicas int
 
 	// OnReplicationLag is called when a batch was not acknowledged by enough
 	// replicas in time. Set it before the first Join.
 	OnReplicationLag func()
-
-	mu       sync.Mutex
-	closed   bool
-	batchers map[string]*batcher
 }
 
 // New returns a Queue. client must have retries disabled (MaxRetries: -1):
 // running Install twice could reuse a range. waitReplicas is how many replicas
 // should have a new number before it is returned.
 func New(client redis.UniversalClient, waitReplicas int) *Queue {
-	return &Queue{client: client, replicas: waitReplicas, batchers: map[string]*batcher{}, OnReplicationLag: func() {}}
+	q := &Queue{client: client, replicas: waitReplicas, OnReplicationLag: func() {}}
+	q.Batcher = NewBatcher(q.issue)
+	return q
 }
 
 func metaKey(event string) string   { return "wr:{" + event + "}:meta" }
@@ -144,8 +142,8 @@ func (q *Queue) reload(ctx context.Context) {
 	}
 }
 
-// run executes one batch and waits for replication on the same connection.
-func (q *Queue) run(ctx context.Context, event string, args []any) ([]int64, error) {
+// issue executes one batch and waits for replication on the same connection.
+func (q *Queue) issue(ctx context.Context, event string, args []any) ([]int64, error) {
 	node, err := q.node(ctx, metaKey(event))
 	if err != nil {
 		return nil, err

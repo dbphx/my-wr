@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/dbphx/my-wr/internal/config"
 	"github.com/dbphx/my-wr/internal/controller"
 	"github.com/dbphx/my-wr/internal/httpapi"
+	"github.com/dbphx/my-wr/internal/kafkaroom"
 	"github.com/dbphx/my-wr/internal/metrics"
 	"github.com/dbphx/my-wr/internal/queue"
 	"github.com/dbphx/my-wr/internal/store"
@@ -31,7 +33,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: waitingroom api|controller|migrate|keygen|pubkey")
+		fmt.Fprintln(os.Stderr, "usage: waitingroom api|controller|kafka|migrate|keygen|pubkey")
 		os.Exit(2)
 	}
 	if err := run(ctx, os.Args[1]); err != nil {
@@ -56,14 +58,17 @@ func run(ctx context.Context, cmd string) error {
 		}
 		fmt.Println(base64.StdEncoding.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)))
 		return nil
-	case "api", "controller", "migrate":
+	case "api", "controller", "kafka", "migrate":
 	default:
 		return fmt.Errorf("unknown command %q", cmd)
 	}
 
-	cfg, err := config.Load(cmd == "api")
+	cfg, err := config.Load(cmd)
 	if err != nil {
 		return err
+	}
+	if cmd == "kafka" {
+		return runKafka(ctx, cfg)
 	}
 	st, err := store.Open(ctx, cfg.DatabaseURL, int32(cfg.DBConns))
 	if err != nil {
@@ -90,6 +95,27 @@ func run(ctx context.Context, cmd string) error {
 		// Leave connections for the snapshot and the main system's calls.
 		PartnerKey: cfg.PartnerKey, AdminKey: cfg.AdminKey, MaxClaims: max(1, cfg.DBConns*3/4)})
 	return serve(ctx, cfg.Addr, h, h.Run)
+}
+
+// runKafka is the same API on Kafka and Redis, without Postgres. It exists to
+// be compared; every instance also competes to call numbers.
+func runKafka(ctx context.Context, cfg config.Config) error {
+	client := redis.NewUniversalClient(cfg.Redis)
+	defer client.Close()
+	room, err := kafkaroom.Open(ctx, client, kafkaroom.Config{
+		Brokers: cfg.KafkaBrokers, Replicas: cfg.KafkaReplicas, Window: cfg.ClaimWindow})
+	if err != nil {
+		return err
+	}
+	defer room.Close()
+	h := httpapi.New(room, room, token.New(cfg.SigningKey, cfg.UserPublicKey), httpapi.Config{
+		PartnerKey: cfg.PartnerKey, AdminKey: cfg.AdminKey, MaxClaims: 2000})
+	return serve(ctx, cfg.Addr, h, func(ctx context.Context) {
+		var wg sync.WaitGroup
+		wg.Go(func() { h.Run(ctx) })
+		wg.Go(func() { room.Run(ctx) })
+		wg.Wait()
+	})
 }
 
 // serve runs the HTTP server and a background job until ctx ends.

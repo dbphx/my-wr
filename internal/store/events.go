@@ -57,6 +57,9 @@ var transitions = map[string][]string{
 	StatePaused:    {StateOpen, StateClosed},
 }
 
+// CanMove reports whether an event may go from one state to another.
+func CanMove(from, to string) bool { return from == to || slices.Contains(transitions[from], to) }
+
 func (s *Store) CreateEvent(ctx context.Context, e NewEvent) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx,
@@ -151,7 +154,7 @@ func (s *Store) UpdateEvent(ctx context.Context, id string, p Patch) (Event, err
 		} else if err != nil {
 			return err
 		}
-		if p.State != nil && *p.State != state && !slices.Contains(transitions[state], *p.State) {
+		if p.State != nil && !CanMove(state, *p.State) {
 			return ErrBadTransition
 		}
 		if p.Capacity != nil && *p.Capacity > capacity {

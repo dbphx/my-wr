@@ -44,9 +44,27 @@ type Config struct {
 	MaxClaims  int // claims processed at once; protects Postgres
 }
 
+// Store keeps events and slots.
+type Store interface {
+	Snapshot(ctx context.Context) (map[string]store.Event, error)
+	CreateEvent(ctx context.Context, e store.NewEvent) error
+	UpdateEvent(ctx context.Context, id string, p store.Patch) (store.Event, error)
+	Claim(ctx context.Context, event, user string, no int64) (store.Claim, error)
+	TicketSpent(ctx context.Context, event string, no int64) (bool, error)
+	Confirm(ctx context.Context, claimID string) (store.Claim, error)
+	Heartbeat(ctx context.Context, claimID string) (store.Claim, error)
+	Release(ctx context.Context, claimID string) (store.Claim, error)
+}
+
+// Queue hands out numbers and knows the last one called.
+type Queue interface {
+	Join(ctx context.Context, event, user string, replace int64) (int64, error)
+	Cursor(ctx context.Context, event string) (int64, error)
+}
+
 type Server struct {
-	store  *store.Store
-	queue  *queue.Queue
+	store  Store
+	queue  Queue
 	tokens *token.Service
 	cfg    Config
 	mux    *http.ServeMux
@@ -57,7 +75,7 @@ type Server struct {
 	cursors cursors
 }
 
-func New(s *store.Store, q *queue.Queue, t *token.Service, cfg Config) *Server {
+func New(s Store, q Queue, t *token.Service, cfg Config) *Server {
 	h := &Server{store: s, queue: q, tokens: t, cfg: cfg, mux: http.NewServeMux(), claims: make(chan struct{}, cfg.MaxClaims), lookup: make(chan struct{}, max(1, cfg.MaxClaims/4))}
 	h.cursors = cursors{read: q.Cursor, last: map[string]cursor{}}
 	h.handle("POST /events/{id}/tickets", h.join)

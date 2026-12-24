@@ -45,6 +45,10 @@ Khi deploy thật: đặt `ORIGIN` và `TICKET_PUBLIC_KEY` (lấy bằng `waitin
 
 Nên dùng Nginx hay Worker: xem [bảng so sánh](docs/so-sanh-nginx-worker.md), đo lại bằng `make compare`.
 
+## Bản Kafka + Redis
+
+`make up-kafka` chạy cùng API trên Kafka thay cho Postgres, ở `http://127.0.0.1:18090`. Bản này dùng để so sánh; `make compare-core` đo và gây sự cố trên cả hai bản. Kết quả và lý do vẫn chọn Postgres: [docs/so-sanh-loi.md](docs/so-sanh-loi.md).
+
 ## Luồng tích hợp
 
 1. Quản trị tạo sự kiện rồi đổi `state` sang `queueing` (chỉ lấy số) hoặc `open`:

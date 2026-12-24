@@ -50,8 +50,9 @@ services:
   sentinel-1: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.7.21 } } }
   sentinel-2: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.7.22 } } }
   sentinel-3: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.7.23 } } }
-  api-1: { <<: *api, networks: [wr] }
-  api-2: { <<: *api, networks: [wr] }
+  # nginx resolves these once, so a restart must not give their address to another container.
+  api-1: { <<: *api, networks: { wr: { ipv4_address: 10.213.7.31 } } }
+  api-2: { <<: *api, networks: { wr: { ipv4_address: 10.213.7.32 } } }
   controller-1: { <<: *app, command: ["controller"], networks: [wr] }
   controller-2: { <<: *app, command: ["controller"], networks: [wr] }
   nginx:

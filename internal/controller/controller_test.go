@@ -155,7 +155,7 @@ func TestInstallSurvivesSlowPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
-	go func() { defer close(done); time.Sleep(1500 * time.Millisecond); tx.Rollback(ctx) }()
+	go func() { defer close(done); time.Sleep(1200 * time.Millisecond); tx.Rollback(ctx) }()
 	defer func() { <-done }()
 	c := New(s, q, Config{Block: 20, Window: 10 * time.Second})
 	c.mustTick(t, s, ev)

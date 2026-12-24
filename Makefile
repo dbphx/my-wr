@@ -2,10 +2,11 @@ export TEST_DATABASE_URL ?= postgres://postgres:test@127.0.0.1:55432/wr?sslmode=
 export TEST_REDIS_A ?= 127.0.0.1:56379
 export TEST_REDIS_B ?= 127.0.0.1:56380
 export TEST_REDIS_C ?= 127.0.0.1:56381
+export TEST_KAFKA ?= 127.0.0.1:59092
 
 .PHONY: test test-up test-down vet
 test: test-up vet
-	go test -race -count=1 ./...
+	go test -race -count=1 -p 3 ./... # timing tests need some idle CPU
 test-up:
 	docker compose -f compose.test.yml up -d --wait
 test-down:
@@ -35,3 +36,15 @@ chaos-worker:
 .PHONY: compare
 compare:
 	./scripts/compare.sh
+
+.PHONY: up-kafka down-kafka chaos-kafka compare-core
+up-kafka:
+	./scripts/dev-env.sh
+	docker compose -f compose.kafka.yml up -d --build --wait nginx sentinel-1 sentinel-2 sentinel-3
+down-kafka:
+	docker compose -f compose.kafka.yml down
+chaos-kafka:
+	./scripts/chaos-kafka.sh
+# Runs the stacks one after the other and leaves both stopped.
+compare-core:
+	CHAOS=1 ./scripts/compare-core.sh
