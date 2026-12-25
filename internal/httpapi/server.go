@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -30,13 +29,7 @@ const (
 	claimWait      = time.Second
 	lookupTimeout  = 500 * time.Millisecond
 	adminTimeout   = time.Minute // creating a large event inserts a row per slot
-
-	maxCapacity = 1_000_000
-	maxRate     = 10_000
-	maxHold     = 86_400
 )
-
-var eventID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 
 type Config struct {
 	PartnerKey string // authenticates the main system
@@ -370,14 +363,8 @@ func (h *Server) createEvent(r *http.Request) (int, any, error) {
 	if err := decode(r, &e); err != nil {
 		return 0, nil, err
 	}
-	if !eventID.MatchString(e.ID) {
-		return 0, nil, badRequest("id must match " + eventID.String())
-	}
-	if e.Mode != store.ModeInventory && e.Mode != store.ModeSession {
-		return 0, nil, badRequest("mode must be inventory or session")
-	}
-	if err := checkLimits(&e.Capacity, &e.Rate, &e.HoldSeconds); err != nil {
-		return 0, nil, err
+	if err := e.Validate(); err != nil {
+		return 0, nil, badRequest(err.Error())
 	}
 	if err := h.store.CreateEvent(r.Context(), e); err != nil {
 		return 0, nil, err
@@ -394,15 +381,8 @@ func (h *Server) updateEvent(r *http.Request) (int, any, error) {
 	if err := decode(r, &p); err != nil {
 		return 0, nil, err
 	}
-	if p.State != nil {
-		switch *p.State {
-		case store.StateScheduled, store.StateQueueing, store.StateOpen, store.StatePaused, store.StateClosed:
-		default:
-			return 0, nil, badRequest("unknown state")
-		}
-	}
-	if err := checkLimits(p.Capacity, p.Rate, p.HoldSeconds); err != nil {
-		return 0, nil, err
+	if err := p.Validate(); err != nil {
+		return 0, nil, badRequest(err.Error())
 	}
 	e, err := h.store.UpdateEvent(r.Context(), r.PathValue("id"), p)
 	if err != nil {
@@ -410,16 +390,4 @@ func (h *Server) updateEvent(r *http.Request) (int, any, error) {
 	}
 	h.Refresh(r.Context())
 	return http.StatusOK, e, nil
-}
-
-func checkLimits(capacity, rate, hold *int) error {
-	switch {
-	case capacity != nil && (*capacity < 0 || *capacity > maxCapacity):
-		return badRequest("capacity must be 0 to " + strconv.Itoa(maxCapacity))
-	case rate != nil && (*rate < 1 || *rate > maxRate):
-		return badRequest("rate must be 1 to " + strconv.Itoa(maxRate))
-	case hold != nil && (*hold < 1 || *hold > maxHold):
-		return badRequest("hold_seconds must be 1 to " + strconv.Itoa(maxHold))
-	}
-	return nil
 }

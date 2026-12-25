@@ -1,0 +1,13 @@
+# Sửa file này rồi chạy `make apply`. Không cần khởi động lại.
+events:
+  - id: demo
+    mode: session      # giới hạn số người ở bên trong cùng lúc
+    capacity: 10       # hệ thống chịu được tối đa 10 người
+    rate: 10           # gọi tối đa bao nhiêu số mỗi giây
+    hold_seconds: 60   # không gửi heartbeat trong thời gian này thì mất chỗ
+    state: open        # scheduled | queueing | open | paused | closed
+
+# Chỉ dùng cho `make demo`.
+demo:
+  users: 25            # số người cùng tới
+  finish: 3            # mỗi lượt có bao nhiêu người mua xong và rời đi

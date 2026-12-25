@@ -17,6 +17,7 @@ vet:
 up:
 	./scripts/dev-env.sh
 	docker compose up -d --build --wait nginx controller-1 controller-2 sentinel-1 sentinel-2 sentinel-3
+	docker compose run --rm events
 down:
 	docker compose down
 load:
@@ -35,3 +36,10 @@ chaos-worker:
 .PHONY: compare
 compare:
 	./scripts/compare.sh
+
+.PHONY: apply demo
+# Run after editing events.yml; nothing needs a restart.
+apply:
+	docker compose run --rm events
+demo: apply
+	set -a; . ./.env; set +a; go run ./cmd/wrdemo -file "$${EVENTS:-events.yml}"

@@ -266,7 +266,7 @@ func TestLateConfirmTellsPartnerToRefund(t *testing.T) {
 func TestLargestEventCanBeCreated(t *testing.T) {
 	e := setup(t, "session", 1)
 	e.want(201, "POST", "/admin/events", "", "admin", map[string]any{
-		"id": e.ev + "x", "mode": "session", "capacity": maxCapacity, "rate": 1, "hold_seconds": 1})
+		"id": e.ev + "x", "mode": "session", "capacity": 1_000_000, "rate": 1, "hold_seconds": 1})
 }
 
 func TestStatusReadsCursorFromRedis(t *testing.T) {

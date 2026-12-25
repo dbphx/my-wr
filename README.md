@@ -19,6 +19,26 @@ make test    # test tích hợp với Postgres và Redis thật
 make down
 ```
 
+## Giới hạn số người bên trong bằng file yml
+
+Không cần Worker. Khai báo trong [events.yml](events.yml):
+
+```yaml
+events:
+  - id: demo
+    mode: session      # giới hạn số người ở bên trong cùng lúc
+    capacity: 10       # hệ thống chịu được tối đa 10 người
+```
+
+- `make up` chạy hệ thống và tạo các sự kiện trong file.
+- `make apply` áp dụng sau khi sửa file, không cần khởi động lại. Xóa một sự kiện khỏi file không đóng nó; hãy đặt `state: closed`.
+- `make demo` giả lập: 25 người tới, 10 người vào, mỗi lượt 3 người mua xong thì đúng 3 người được vào thêm.
+- `EVENTS=./file-khac.yml make demo` dùng file khác.
+
+Khi khách mua xong, hệ thống chính gọi `POST /claims/{claim_id}/release` để nhường chỗ. Khi khách còn ở trong, gọi `POST /claims/{claim_id}/heartbeat` trước khi hết `hold_seconds`. Ai mất kết nối thì chỗ được cấp lại sau `hold_seconds` cộng 5 giây.
+
+Giảm `capacity` xuống dưới số người đang ở trong sẽ bị từ chối; đợi bớt người rồi chạy lại `make apply`.
+
 ## Worker (Cloudflare)
 
 `worker/` đứng trước API và giữ một con số cho mỗi sự kiện: cursor, tức số lớn nhất đã được gọi.

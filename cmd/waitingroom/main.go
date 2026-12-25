@@ -19,6 +19,7 @@ import (
 
 	"github.com/dbphx/my-wr/internal/config"
 	"github.com/dbphx/my-wr/internal/controller"
+	"github.com/dbphx/my-wr/internal/eventfile"
 	"github.com/dbphx/my-wr/internal/httpapi"
 	"github.com/dbphx/my-wr/internal/metrics"
 	"github.com/dbphx/my-wr/internal/queue"
@@ -31,7 +32,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: waitingroom api|controller|migrate|keygen|pubkey")
+		fmt.Fprintln(os.Stderr, "usage: waitingroom api|controller|migrate|apply|keygen|pubkey")
 		os.Exit(2)
 	}
 	if err := run(ctx, os.Args[1]); err != nil {
@@ -56,7 +57,7 @@ func run(ctx context.Context, cmd string) error {
 		}
 		fmt.Println(base64.StdEncoding.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)))
 		return nil
-	case "api", "controller", "migrate":
+	case "api", "controller", "migrate", "apply":
 	default:
 		return fmt.Errorf("unknown command %q", cmd)
 	}
@@ -72,6 +73,13 @@ func run(ctx context.Context, cmd string) error {
 	defer st.Close()
 	if cmd == "migrate" {
 		return st.Migrate(ctx)
+	}
+	if cmd == "apply" { // makes the events match the YAML file
+		f, err := eventfile.Load(os.Getenv("WR_EVENTS_FILE"))
+		if err != nil {
+			return err
+		}
+		return f.Apply(ctx, st)
 	}
 	client := redis.NewUniversalClient(cfg.Redis)
 	defer client.Close()

@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"regexp"
 	"slices"
 	"time"
 
@@ -16,6 +18,45 @@ type NewEvent struct {
 	Capacity    int    `json:"capacity"`
 	Rate        int    `json:"rate"`
 	HoldSeconds int    `json:"hold_seconds"`
+}
+
+const (
+	maxCapacity = 1_000_000
+	maxRate     = 10_000
+	maxHold     = 86_400
+)
+
+var eventID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
+// Validate explains what is wrong with a new event, if anything.
+func (e NewEvent) Validate() error {
+	if !eventID.MatchString(e.ID) {
+		return errors.New("id must match " + eventID.String())
+	}
+	if e.Mode != ModeInventory && e.Mode != ModeSession {
+		return errors.New("mode must be inventory or session")
+	}
+	return Patch{Capacity: &e.Capacity, Rate: &e.Rate, HoldSeconds: &e.HoldSeconds}.Validate()
+}
+
+// Validate checks the fields that are set.
+func (p Patch) Validate() error {
+	if p.State != nil {
+		switch *p.State {
+		case StateScheduled, StateQueueing, StateOpen, StatePaused, StateClosed:
+		default:
+			return errors.New("unknown state")
+		}
+	}
+	switch {
+	case p.Capacity != nil && (*p.Capacity < 0 || *p.Capacity > maxCapacity):
+		return fmt.Errorf("capacity must be 0 to %d", maxCapacity)
+	case p.Rate != nil && (*p.Rate < 1 || *p.Rate > maxRate):
+		return fmt.Errorf("rate must be 1 to %d", maxRate)
+	case p.HoldSeconds != nil && (*p.HoldSeconds < 1 || *p.HoldSeconds > maxHold):
+		return fmt.Errorf("hold_seconds must be 1 to %d", maxHold)
+	}
+	return nil
 }
 
 // Gap is a range (From, To] of numbers that may never have been issued.

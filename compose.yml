@@ -39,6 +39,15 @@ services:
     restart: "no"
     depends_on: { postgres: { condition: service_healthy } }
     networks: [wr]
+  # Creates or updates the events listed in events.yml.
+  events:
+    <<: *app
+    command: ["apply"]
+    restart: "no"
+    environment: { <<: *env, WR_EVENTS_FILE: /events.yml }
+    volumes: ["${EVENTS:-./events.yml}:/events.yml:ro"]
+    depends_on: { migrate: { condition: service_completed_successfully } }
+    networks: [wr]
   redis-1:
     image: redis:7.4-alpine
     command: ["redis-server", "--appendonly", "yes"]
@@ -50,8 +59,9 @@ services:
   sentinel-1: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.7.21 } } }
   sentinel-2: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.7.22 } } }
   sentinel-3: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.7.23 } } }
-  api-1: { <<: *api, networks: [wr] }
-  api-2: { <<: *api, networks: [wr] }
+  # nginx resolves these once, so a restart must not give their address to another container.
+  api-1: { <<: *api, networks: { wr: { ipv4_address: 10.213.7.31 } } }
+  api-2: { <<: *api, networks: { wr: { ipv4_address: 10.213.7.32 } } }
   controller-1: { <<: *app, command: ["controller"], networks: [wr] }
   controller-2: { <<: *app, command: ["controller"], networks: [wr] }
   nginx:
