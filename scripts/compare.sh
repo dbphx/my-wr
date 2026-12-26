@@ -1,30 +1,48 @@
 #!/bin/bash
-# Sends the same load through nginx alone and through the Worker, and counts
-# what reaches the API. Runs each twice, in mirrored order. Needs `make up`.
+# Sends the same load through nginx alone, through a simulated Cloudflare CDN
+# and through the Worker, counting what reaches the API. Each runs twice, in
+# mirrored order; MODES="cdn cdn" picks some. Then takes the API and nginx away and asks for status again.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+./scripts/dev-env.sh
 set -a; . ./.env; set +a
-origin=http://127.0.0.1:8088
-[ -d worker/node_modules ] || (cd worker && npm ci)
-go build -o bin/wrload ./cmd/wrload
-TICKET_PUBLIC_KEY=$(go run ./cmd/waitingroom pubkey) worker/node_modules/.bin/workerd serve worker/bench.capnp & pid=$!
-trap 'kill $pid 2>/dev/null' EXIT
-for _ in $(seq 50); do curl -so /dev/null http://127.0.0.1:8789/ && break; sleep 0.2; done
+docker compose build -q api-1
+export TICKET_PUBLIC_KEY=$(docker run --rm -e WR_SIGNING_SEED my-wr:dev pubkey)
+dc() { docker compose -f compose.yml -f compose.cloudflare.yml "$@"; }
+dc build -q worker
+dc up -d --wait nginx controller-1 controller-2 sentinel-2 sentinel-3 cdn-1 cdn-2 worker 2>/dev/null
+trap 'dc stop 2>/dev/null' EXIT
+sleep 10 # let start-up work settle
 
 # Requests handled by the API so far, for one route.
 count() {
-  for a in api-1 api-2; do docker compose exec -T $a wget -qO- http://127.0.0.1:8080/metrics 2>/dev/null; done |
+  for a in api-1 api-2; do dc exec -T $a wget -qO- http://127.0.0.1:8080/metrics 2>/dev/null; done |
     awk -v r="$1" '/^wr_http_request_seconds_count/ && index($0, r) {n+=$NF} END{print n+0}'
+}
+# Inside the network: Docker's port forwarding on a Mac would hide the differences.
+load() {
+  docker run --rm --network my-wr --entrypoint wrload -e WR_ADMIN_KEY -e WR_PARTNER_KEY -e WR_DEV_USER_SEED \
+    my-wr:dev -admin-url http://nginx "$@" || true
 }
 measure() { # name, url
   local s c start; s=$(count /status); c=$(count /claims\"); start=$SECONDS
   echo "== $1"
-  ./bin/wrload -url "$2" -admin-url $origin -users "${USERS:-20000}" -capacity 3000 -rate 1000 \
-    -workers 200 -impatient -status 5s -timeout 60s
+  load -url "$2" -users "${USERS:-20000}" -capacity 3000 -rate 1000 -workers 200 -impatient -status 5s -timeout 60s
   echo "api:    status=$(($(count /status) - s)) claims=$(($(count /claims\") - c)) in $((SECONDS - start))s"
   # Separate run: measuring the delay polls the API itself and would skew the counts.
-  ./bin/wrload -url "$2" -admin-url $origin -users 2000 -capacity 2000 -rate 200 -workers 50 -lag -timeout 60s | grep -E '^(lag|FAIL)'
+  load -url "$2" -users 2000 -capacity 2000 -rate 200 -workers 50 -lag -timeout 60s | grep -E '^(lag|FAIL)'
 }
-for t in nginx worker worker nginx; do
-  [ $t = nginx ] && measure "nginx" $origin || measure "worker" http://127.0.0.1:8789
-done
+nginx=http://nginx cdn=http://cdn-1,http://cdn-2 worker=http://worker:8789
+for t in ${MODES:-nginx cdn worker worker cdn nginx}; do measure $t "${!t}"; done
+
+echo "== outage"
+dc run --rm events >/dev/null 2>&1
+ask() {
+  for t in nginx cdn-1 worker:8789; do
+    printf '%s: %s -> ' "$1" "$t"
+    dc exec -T cdn-2 curl -s -m 8 -o /dev/null -w '%{http_code}\n' "http://$t/events/demo/status" || true
+  done
+}
+sleep 2; ask "all up"
+dc stop api-1 api-2 2>/dev/null; sleep 5; ask "API down"
+dc stop nginx 2>/dev/null; sleep 5; ask "API and nginx down"

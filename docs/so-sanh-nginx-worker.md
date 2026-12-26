@@ -1,31 +1,47 @@
-# So sánh: Nginx và Worker
+# So sánh: Nginx, Cloudflare CDN và Cloudflare Worker
 
 Phần cấp số (Redis), giữ suất (Postgres) và controller giống hệt nhau. Chỉ lớp đứng trước API khác nhau.
 
 - **Nginx:** cache trạng thái 1 giây, chuyển mọi yêu cầu khác tới API.
+- **CDN + Cache Rule:** Cloudflare cache trạng thái 1 giây ở từng trung tâm dữ liệu, phần còn lại đi qua Nginx.
 - **Worker:** giữ cursor trong bộ nhớ, kiểm tra vé và chặn người chưa tới lượt. Một `CursorHolder` hỏi API thay cho mọi Worker.
 
-## Số đo ngày 2026-12-23
+## Số đo ngày 2026-12-26
 
-`make compare`: mỗi cách chạy hai lượt theo thứ tự Nginx, Worker, Worker, Nginx. Mỗi lượt 20.000 người, 3.000 suất, và ai cũng thử nhận suất một lần khi chưa tới lượt.
+`make compare`, mỗi cách hai lượt. Mỗi lượt 20.000 người, 3.000 suất, và ai cũng thử nhận suất một lần khi chưa tới lượt. Cloudflare ở đây là **giả lập trên máy**: CDN là hai Nginx cache riêng (`deploy/cdn.conf`), Worker chạy trong `workerd`, runtime mã nguồn mở của Cloudflare.
 
-| | Nginx | Worker |
-|---|---|---|
-| Số trùng / suất cấp lố | 0 / 0 | 0 / 0 |
-| Lượt nhận suất tới API | 23.000 | **3.000** |
-| Lượt hỏi trạng thái tới API, trong khoảng 20 giây | 9 và 10 | 17 và 15 |
-| Cursor hiện chậm hơn API, trung vị | 0,49 và 0,51 giây | **0,25 và 0,34 giây** |
-| Cursor hiện chậm hơn API, lớn nhất | 1,5 giây | **0,3 và 0,4 giây** |
-| Trả trạng thái | 18.800 và 21.500/giây | 17.400 và 19.900/giây |
-| Độ trễ trạng thái, p50 | 1 ms | 3,9 ms |
-| Lấy số | 7.000 và 9.200/giây | 5.600 và 6.600/giây |
-| Độ trễ lấy số, p50 | 4,9 và 6,3 ms | 19,7 và 22,3 ms |
+| | Nginx | CDN | Worker |
+|---|---|---|---|
+| Số trùng / suất cấp lố | 0 / 0 | 0 / 0 | 0 / 0 |
+| Lượt nhận suất tới API | 23.000 | 23.000 | **3.000** |
+| Lượt hỏi trạng thái tới API, trong 17–22 giây | 8 và 8 | 12 và 12 | 17 và 16 |
+| Số đang gọi hiện chậm hơn API, trung vị | 0,46 và 0,48 giây | 0,74 và 0,76 giây | **0,35 và 0,43 giây** |
+| Số đang gọi hiện chậm hơn API, lớn nhất | 1,4 và 1,5 giây | 1,7 và 4,1 giây | **0,4 và 0,6 giây** |
+| Trả trạng thái | 73.700 và 70.900/giây | 68.500 và 76.300/giây | 18.100 và 19.000/giây |
+| Lấy số | 19.600 và 22.200/giây | 16.800 và 19.300/giây | 6.000 và 6.400/giây |
+| Độ trễ lấy số, p50 | 8,4 và 7,6 ms | 9,9 và 8,4 ms | 29,6 và 24,1 ms |
+| Tắt cả hai API: còn xem được trạng thái | có | không (504) | có |
+| Tắt cả API và Nginx | không | không (504) | có |
 
 Cách đọc các số này:
 
-- Mọi thứ chạy trên một máy M1 Pro cùng công cụ tạo tải. Worker chạy bằng `workerd` một luồng, còn Nginx dùng nhiều tiến trình. Vì vậy tốc độ và độ trễ chỉ để tham khảo.
-- Ở mô hình thử, Worker còn đi thêm một chặng qua Nginx để tới API, nên lấy số chậm hơn.
-- Lợi ích chính của Cloudflare là chạy ở nhiều nơi gần khách. Phép đo này **không** thể hiện được điều đó.
+- Mọi thứ, kể cả công cụ tạo tải, chạy chung một máy M1 Pro. Worker chỉ là **một** tiến trình `workerd` một luồng, còn Nginx dùng nhiều tiến trình. Tốc độ của Worker ở đây không phải tốc độ của Cloudflare.
+- Không có độ trễ mạng giữa khách, Cloudflare và máy chủ. Lợi ích chính của Cloudflare là ở nhiều nơi gần khách, phép đo này **không** thể hiện được.
+- CDN được đo trong một lần chạy riêng, ngay sau lần chạy của Nginx và Worker.
+- CDN giả lập không trả bản cũ khi máy chủ lỗi. Cloudflare thật có làm vậy hay không tùy cấu hình, chưa thử.
+- Số đo cũ hơn (2026-12-23) đi qua cổng Docker trên macOS nên thấp hơn; không so trực tiếp với bảng này.
+
+### CDN phải bỏ qua cache của Nginx
+
+Lần đo đầu để hai lớp cache chồng nhau: số đang gọi hiện chậm **2,4 giây** (trung vị, cả hai lượt), lớn nhất 3,5 giây. Khi bản nhớ hết hạn, Nginx trả ngay bản cũ rồi mới đi hỏi API, và CDN giữ bản cũ đó thêm một giây nữa. Gửi header `X-WR-Edge: 1` để Nginx không cache thì còn khoảng 0,75 giây. Đổi lại, mỗi trung tâm dữ liệu có khách sẽ hỏi API khoảng một lượt mỗi giây cho mỗi sự kiện.
+
+## Cấu hình Cloudflare cho cách CDN
+
+Chưa thử trên Cloudflare thật.
+
+1. Cloudflare Tunnel trỏ vào Nginx, đóng cổng ra ngoài.
+2. Cache Rule cho `/events/*/status`: cho phép cache, theo header của máy chủ (API gửi `max-age=1`). Mặc định Cloudflare không cache JSON.
+3. Transform Rule cho cùng đường dẫn: thêm header `X-WR-Edge: 1` khi gửi về máy chủ.
 
 ## Khác biệt khi vận hành
 
@@ -38,7 +54,8 @@ Cách đọc các số này:
 
 ## Chọn cách nào
 
-- **Nginx** cho hệ thống nội bộ hoặc sự kiện mà vài máy Nginx chịu được. Đơn giản hơn và chi phí cố định.
-- **Worker** cho đợt mở bán công khai, đông và khó đoán, hoặc khi đã dùng Cloudflare.
+- **Nginx** cho hệ thống nội bộ hoặc sự kiện mà vài máy Nginx chịu được. Đơn giản nhất và chi phí cố định.
+- **CDN + Cache Rule** khi cần Cloudflare gánh lượt hỏi trạng thái mà không muốn vận hành Worker. Người chưa tới lượt vẫn gọi được tới API.
+- **Worker** cho đợt mở bán công khai, đông và khó đoán: chặn người chưa tới lượt từ ngoài và vẫn trả trạng thái khi máy chủ lỗi.
 
-Hai cách dùng chung API nên chuyển đổi không ảnh hưởng số đã phát hay suất đã giữ.
+Cả ba dùng chung API nên chuyển đổi không ảnh hưởng số đã phát hay suất đã giữ.

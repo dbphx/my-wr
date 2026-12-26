@@ -1,0 +1,18 @@
+# Adds two stand-ins for Cloudflare in front of the local stack, for scripts/compare.sh:
+#   docker compose -f compose.yml -f compose.cloudflare.yml ...
+# cdn-1 and cdn-2 act as two data centers with a Cache Rule on the status URL;
+# worker runs the Worker in workerd, Cloudflare's open-source runtime.
+x-cdn: &cdn
+  image: nginx:1.27-alpine
+  volumes: ["./deploy/cdn.conf:/etc/nginx/nginx.conf:ro"]
+  depends_on: [nginx]
+  networks: [wr]
+services:
+  cdn-1: *cdn
+  cdn-2: *cdn
+  worker:
+    build: ./worker
+    image: my-wr-worker:dev
+    environment: { TICKET_PUBLIC_KEY: "${TICKET_PUBLIC_KEY:-}" }
+    depends_on: [nginx]
+    networks: [wr]
