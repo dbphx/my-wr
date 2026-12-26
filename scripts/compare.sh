@@ -1,7 +1,8 @@
 #!/bin/bash
 # Sends the same load through nginx alone, through a simulated Cloudflare CDN
 # and through the Worker, counting what reaches the API. Each runs twice, in
-# mirrored order; MODES="cdn cdn" picks some. Then takes the API and nginx away and asks for status again.
+# mirrored order; MODES="cdn cdn" picks some and WORKERS=4 runs more Worker
+# processes. Then takes the API and nginx away and asks for status again.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ./scripts/dev-env.sh
@@ -10,7 +11,8 @@ docker compose build -q api-1
 export TICKET_PUBLIC_KEY=$(docker run --rm -e WR_SIGNING_SEED my-wr:dev pubkey)
 dc() { docker compose -f compose.yml -f compose.cloudflare.yml "$@"; }
 dc build -q worker
-dc up -d --wait nginx controller-1 controller-2 sentinel-2 sentinel-3 cdn-1 cdn-2 worker 2>/dev/null
+n=${WORKERS:-1} # workerd is single-threaded; each process also has its own CursorHolder
+dc up -d --wait --scale worker=$n nginx controller-1 controller-2 sentinel-2 sentinel-3 cdn-1 cdn-2 worker 2>/dev/null
 trap 'dc stop 2>/dev/null' EXIT
 sleep 10 # let start-up work settle
 
@@ -32,13 +34,13 @@ measure() { # name, url
   # Separate run: measuring the delay polls the API itself and would skew the counts.
   load -url "$2" -users 2000 -capacity 2000 -rate 200 -workers 50 -lag -timeout 60s | grep -E '^(lag|FAIL)'
 }
-nginx=http://nginx cdn=http://cdn-1,http://cdn-2 worker=http://worker:8789
+nginx=http://nginx cdn=http://cdn-1,http://cdn-2 worker=$(seq -f "http://my-wr-worker-%g:8789" -s , "$n" | sed "s/,$//")
 for t in ${MODES:-nginx cdn worker worker cdn nginx}; do measure $t "${!t}"; done
 
 echo "== outage"
 dc run --rm events >/dev/null 2>&1
 ask() {
-  for t in nginx cdn-1 worker:8789; do
+  for t in nginx cdn-1 my-wr-worker-1:8789; do # one process, as they share no memory here
     printf '%s: %s -> ' "$1" "$t"
     dc exec -T cdn-2 curl -s -m 8 -o /dev/null -w '%{http_code}\n' "http://$t/events/demo/status" || true
   done
