@@ -294,6 +294,18 @@ func (c *Controller) syncRedis(ctx context.Context, e store.Event) (store.Event,
 func (c *Controller) plan(ctx context.Context, e store.Event) (plan, error) {
 	// Numbers already issued are still called when Redis is unavailable.
 	e, redisErr := c.syncRedis(ctx, e)
+	if e.State == store.StateOpen && e.Draw && e.DrawSeed == "" {
+		// Only Redis knows everyone who joined, so the opening waits for it.
+		if redisErr != nil {
+			return plan{event: e}, redisErr
+		}
+		drawn, err := c.store.DrawNow(ctx, e.ID, e.Epoch, e.Issued)
+		if err != nil {
+			return plan{event: e}, err
+		}
+		slog.Info("drawn", "event", e.ID, "to", drawn.DrawTo, "seed", drawn.DrawSeed)
+		e = drawn
+	}
 	p := plan{event: e, ok: true}
 	if e.State == store.StateOpen {
 		// More supply than this cannot change the result.

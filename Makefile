@@ -61,3 +61,8 @@ compare-core:
 # Several sales sharing the system limits. Needs `make up`.
 sales:
 	./scripts/sales.sh
+
+.PHONY: draw
+# Shows who gets tickets with and without a draw. Needs `make up`.
+draw:
+	./scripts/draw.sh

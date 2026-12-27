@@ -12,6 +12,7 @@ events:
     rate: 10           # gọi tối đa bao nhiêu số mỗi giây
     hold_seconds: 60   # không gửi heartbeat trong thời gian này thì mất chỗ
     fixed_turn: false  # true: hold_seconds tính từ lúc được gọi, heartbeat không gia hạn
+    draw: false        # true: ai vào trước giờ mở bán được xếp thứ tự ngẫu nhiên; chỉ đổi được khi còn scheduled
     state: open        # scheduled | queueing | open | paused | closed
 
 # Chỉ dùng cho `make demo`.

@@ -27,6 +27,7 @@ type Event struct {
 	Rate        int    `yaml:"rate"`
 	HoldSeconds int    `yaml:"hold_seconds"`
 	FixedTurn   bool   `yaml:"fixed_turn"`
+	Draw        bool   `yaml:"draw"`
 	State       string `yaml:"state"`
 }
 
@@ -79,11 +80,11 @@ func Load(path string) (File, error) {
 }
 
 func (e Event) create() store.NewEvent {
-	return store.NewEvent{ID: e.ID, Mode: e.Mode, Capacity: e.Capacity, Rate: e.Rate, HoldSeconds: e.HoldSeconds, FixedTurn: e.FixedTurn}
+	return store.NewEvent{ID: e.ID, Mode: e.Mode, Capacity: e.Capacity, Rate: e.Rate, HoldSeconds: e.HoldSeconds, FixedTurn: e.FixedTurn, Draw: e.Draw}
 }
 
 func (e Event) patch() store.Patch {
-	return store.Patch{State: &e.State, Capacity: &e.Capacity, Rate: &e.Rate, HoldSeconds: &e.HoldSeconds, FixedTurn: &e.FixedTurn}
+	return store.Patch{State: &e.State, Capacity: &e.Capacity, Rate: &e.Rate, HoldSeconds: &e.HoldSeconds, FixedTurn: &e.FixedTurn, Draw: &e.Draw}
 }
 
 // Apply creates missing events and updates the others, all or nothing. Events

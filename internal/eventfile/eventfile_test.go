@@ -63,7 +63,7 @@ func TestApply(t *testing.T) {
 	for _, step := range []struct {
 		text     string
 		capacity int
-	}{{text, 10}, {text, 10}, {strings.Replace(text, "10", "13", 1), 13}, {strings.Replace(text, "10", "4", 1), 4}} {
+	}{{text, 10}, {text, 10}, {strings.Replace(text, "capacity: 10", "capacity: 13", 1), 13}, {strings.Replace(text, "capacity: 10", "capacity: 4", 1), 4}} {
 		f, err := load(t, step.text)
 		if err != nil {
 			t.Fatal(err)

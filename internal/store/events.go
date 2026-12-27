@@ -18,6 +18,7 @@ type NewEvent struct {
 	Rate        int    `json:"rate"`
 	HoldSeconds int    `json:"hold_seconds"`
 	FixedTurn   bool   `json:"fixed_turn"`
+	Draw        bool   `json:"draw"`
 }
 
 const (
@@ -73,13 +74,17 @@ type Event struct {
 	Rate        int    `json:"rate"`
 	HoldSeconds int    `json:"hold_seconds"`
 	// FixedTurn makes hold_seconds run from the call and never be extended.
-	FixedTurn bool  `json:"fixed_turn"`
-	Serving   int64 `json:"serving"`
-	Issued    int64 `json:"issued"`
-	Ceiling   int64 `json:"ceiling"`
-	Epoch     int64 `json:"epoch"`
-	Gaps      []Gap `json:"gaps"`
-	SoldOut   bool  `json:"sold_out"`
+	FixedTurn bool `json:"fixed_turn"`
+	// Draw puts everyone who joins before the opening in random order.
+	Draw     bool   `json:"draw"`
+	DrawSeed string `json:"draw_seed"` // empty until drawn
+	DrawTo   int64  `json:"draw_to"`
+	Serving  int64  `json:"serving"`
+	Issued   int64  `json:"issued"`
+	Ceiling  int64  `json:"ceiling"`
+	Epoch    int64  `json:"epoch"`
+	Gaps     []Gap  `json:"gaps"`
+	SoldOut  bool   `json:"sold_out"`
 }
 
 // Patch changes the fields that are set.
@@ -89,6 +94,7 @@ type Patch struct {
 	Rate        *int    `json:"rate"`
 	HoldSeconds *int    `json:"hold_seconds"`
 	FixedTurn   *bool   `json:"fixed_turn"`
+	Draw        *bool   `json:"draw"`
 }
 
 // Epoch is a range (Base, Ceiling] of numbers owned by one Redis installation.
@@ -109,9 +115,9 @@ func (s *Store) CreateEvent(ctx context.Context, e NewEvent) error {
 }
 
 func createEvent(ctx context.Context, tx pgx.Tx, e NewEvent) error {
-	tag, err := tx.Exec(ctx, `INSERT INTO events (id, mode, capacity, rate, hold_seconds, fixed_turn)
-		VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING`,
-		e.ID, e.Mode, e.Capacity, e.Rate, e.HoldSeconds, e.FixedTurn)
+	tag, err := tx.Exec(ctx, `INSERT INTO events (id, mode, capacity, rate, hold_seconds, fixed_turn, draw)
+		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+		e.ID, e.Mode, e.Capacity, e.Rate, e.HoldSeconds, e.FixedTurn, e.Draw)
 	if err != nil {
 		return err
 	}
@@ -127,7 +133,7 @@ func addSlots(ctx context.Context, tx pgx.Tx, id string, n int) error {
 }
 
 const eventSelect = `
-SELECT e.id, e.mode, e.state, e.capacity, e.rate, e.hold_seconds, e.fixed_turn, e.serving, e.issued, e.ceiling, e.epoch,
+SELECT e.id, e.mode, e.state, e.capacity, e.rate, e.hold_seconds, e.fixed_turn, e.draw, e.draw_seed, e.draw_to, e.serving, e.issued, e.ceiling, e.epoch,
        ARRAY(SELECT from_no FROM event_gaps g WHERE g.event_id = e.id ORDER BY from_no),
        ARRAY(SELECT to_no FROM event_gaps g WHERE g.event_id = e.id ORDER BY from_no),
        e.mode = 'inventory'
@@ -138,7 +144,7 @@ FROM events e `
 func scanEvent(row pgx.CollectableRow) (Event, error) {
 	var e Event
 	var from, to []int64
-	err := row.Scan(&e.ID, &e.Mode, &e.State, &e.Capacity, &e.Rate, &e.HoldSeconds, &e.FixedTurn,
+	err := row.Scan(&e.ID, &e.Mode, &e.State, &e.Capacity, &e.Rate, &e.HoldSeconds, &e.FixedTurn, &e.Draw, &e.DrawSeed, &e.DrawTo,
 		&e.Serving, &e.Issued, &e.Ceiling, &e.Epoch, &from, &to, &e.SoldOut)
 	e.Gaps = make([]Gap, len(from))
 	for i := range from {
@@ -213,7 +219,8 @@ func (s *Store) UpdateEvent(ctx context.Context, id string, p Patch) (Event, err
 func updateEvent(ctx context.Context, tx pgx.Tx, id, mode string, p Patch) error {
 	var state, has string
 	var capacity int
-	err := tx.QueryRow(ctx, `SELECT state, mode, capacity FROM events WHERE id=$1 FOR UPDATE`, id).Scan(&state, &has, &capacity)
+	var draw bool
+	err := tx.QueryRow(ctx, `SELECT state, mode, capacity, draw FROM events WHERE id=$1 FOR UPDATE`, id).Scan(&state, &has, &capacity, &draw)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return ErrNotFound
@@ -223,6 +230,8 @@ func updateEvent(ctx context.Context, tx pgx.Tx, id, mode string, p Patch) error
 		return fmt.Errorf("mode is %s and cannot change; use a new id", has)
 	case p.State != nil && !CanMove(state, *p.State):
 		return ErrBadTransition
+	case p.Draw != nil && *p.Draw != draw && state != StateScheduled:
+		return ErrDrawFixed
 	}
 	if p.Capacity != nil && *p.Capacity > capacity {
 		if err := addSlots(ctx, tx, id, *p.Capacity-capacity); err != nil {
@@ -234,9 +243,9 @@ func updateEvent(ctx context.Context, tx pgx.Tx, id, mode string, p Patch) error
 		}
 	}
 	_, err = tx.Exec(ctx, `UPDATE events SET state=COALESCE($2::text,state), capacity=COALESCE($3,capacity),
-		rate=COALESCE($4,rate), hold_seconds=COALESCE($5,hold_seconds), fixed_turn=COALESCE($6,fixed_turn),
+		rate=COALESCE($4,rate), hold_seconds=COALESCE($5,hold_seconds), fixed_turn=COALESCE($6,fixed_turn), draw=COALESCE($7,draw),
 		closed_at=CASE WHEN $2::text='closed' THEN COALESCE(closed_at, now()) ELSE closed_at END WHERE id=$1`,
-		id, p.State, p.Capacity, p.Rate, p.HoldSeconds, p.FixedTurn)
+		id, p.State, p.Capacity, p.Rate, p.HoldSeconds, p.FixedTurn, p.Draw)
 	return err
 }
 

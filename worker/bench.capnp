@@ -9,7 +9,10 @@ const config :Workerd.Config = (
   sockets = [(name = "http", address = "*:8789", http = (), service = "main")],
 );
 const main :Workerd.Worker = (
-  modules = [(name = "index.js", esModule = embed "src/index.js")],
+  modules = [
+    (name = "index.js", esModule = embed "src/index.js"),
+    (name = "draw.js", esModule = embed "src/draw.js"),
+  ],
   compatibilityDate = "2026-12-01",
   durableObjectNamespaces = [(className = "CursorHolder", uniqueKey = "cursor-holder")],
   durableObjectStorage = (inMemory = void),

@@ -60,6 +60,30 @@ Cần biết trước:
 - Với `fixed_turn`, đồng hồ vẫn chạy khi khách đang chờ chỗ trống sau lúc được gọi.
 - Bản Kafka không hỗ trợ các mục này.
 
+## Bốc thăm lúc mở bán
+
+Mặc định ai vào trước được trước, nên máy nhanh và bot có lợi. Đặt `draw: true` cho sự kiện thì mọi người vào **trước giờ mở bán** được xếp thứ tự ngẫu nhiên; ai vào sau xếp sau họ, theo thứ tự đến.
+
+- Chỉ bật hoặc tắt được khi sự kiện còn `scheduled` (sau đó trả `409 draw_fixed`). Cho khách vào phòng chờ bằng `queueing`, rồi chuyển `open` để mở bán.
+- Trước khi bốc thăm, lấy vé trả `{"ticket", "drawing": true}`, chưa có `number`. Vé này dùng được luôn sau khi bốc.
+- Sau khi bốc, `/status` có `draw: {"done": true, "seed", "to"}`. Trang chờ tự tính vị trí bằng hàm `position` trong [worker/src/draw.js](worker/src/draw.js), từ số `no` nằm trong vé. **Đừng để mọi khách gọi lại `POST /tickets`** để hỏi số, vì lúc mở bán họ sẽ gọi cùng lúc.
+- `seed` được tạo ngẫu nhiên lúc mở bán và chỉ ghi một lần, nên không ai biết trước. Sau đó ai cũng tính lại được thứ tự.
+
+`make draw` so sánh có và không bốc thăm. 200 máy nhanh vào trước, 1.800 người vào sau, 200 vé:
+
+| | Máy nhanh có vé | Người vào sau có vé |
+|---|---|---|
+| Không bốc thăm | 200 (100%) | 0 |
+| Bốc thăm | 17 (8%) | 183 (10%) |
+| Bốc thăm, Redis chính chết ngay trước giờ mở | 12 (6%) | 188 (10%) |
+
+Cần biết trước:
+
+- Bốc thăm xóa lợi thế về tốc độ, không chặn một người dùng nhiều tài khoản. Mỗi tài khoản vẫn là một lượt bốc.
+- Bốc thăm cần Redis. Redis chết đúng lúc mở bán thì việc gọi số chờ tới khi nó hồi phục.
+- Ai có số bị mất khi Redis hỏng thì không được bốc, vẫn được gọi ở cuối nhóm.
+- Bản Kafka không hỗ trợ.
+
 ## Worker (Cloudflare)
 
 `worker/` đứng trước API và giữ một con số cho mỗi sự kiện: cursor, tức số lớn nhất đã được gọi.

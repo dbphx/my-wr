@@ -74,3 +74,9 @@ CREATE TABLE IF NOT EXISTS system_limits (
     max_rate   int NOT NULL DEFAULT 0 CHECK (max_rate >= 0)
 );
 INSERT INTO system_limits DEFAULT VALUES ON CONFLICT DO NOTHING;
+
+-- With a draw, numbers up to draw_to are put in random order when the event
+-- opens. draw_seed is empty until then and never changes afterwards.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS draw boolean NOT NULL DEFAULT false;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS draw_seed text NOT NULL DEFAULT '';
+ALTER TABLE events ADD COLUMN IF NOT EXISTS draw_to bigint NOT NULL DEFAULT 0;

@@ -6,6 +6,7 @@
 // Isolates answer from memory. CursorHolder is the single place that asks the
 // API, so the API sees about one request per second per event, worldwide.
 import { DurableObject } from "cloudflare:workers";
+import { position } from "./draw.js";
 
 const TTL = 1000; // ms a cursor counts as current
 const MAX_STALE = 3000; // ms an isolate may answer from memory while refreshing
@@ -48,7 +49,8 @@ async function claim(event, request, env, ctx) {
   if (!no) return error(401, "unauthorized");
   const s = await current(event, env, ctx);
   // Without a cursor the API decides; it checks again in any case.
-  if (s.code === 200 && no > s.body.serving) return error(409, "not_called", 2);
+  const place = s.code === 200 && position(no, s.body);
+  if (s.code === 200 && (place === null || place > s.body.serving)) return error(409, "not_called", 2);
   return forward(event, "claims", env, { "Content-Type": "application/json" }, JSON.stringify({ ticket }));
 }
 

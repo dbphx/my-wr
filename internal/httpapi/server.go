@@ -172,6 +172,7 @@ var known = []struct {
 	{store.ErrAlreadyConfirmed, &apiError{code: 409, name: "already_confirmed"}},
 	{store.ErrWrongMode, &apiError{code: 409, name: "wrong_mode"}},
 	{store.ErrFixedTurn, &apiError{code: 409, name: "fixed_turn"}},
+	{store.ErrDrawFixed, &apiError{code: 409, name: "draw_fixed"}},
 	{store.ErrBadTransition, &apiError{code: 409, name: "bad_transition"}},
 	{queue.ErrRecovering, &apiError{code: 503, name: "recovering", retry: 2}},
 	{queue.ErrExhausted, &apiError{code: 503, name: "recovering", retry: 2}},
@@ -292,14 +293,19 @@ func (h *Server) join(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	if no <= e.Serving && !e.SoldOut && h.ticketSpent(r.Context(), e.ID, no) {
+	pos, drawn := e.Position(no)
+	if drawn && pos <= e.Serving && !e.SoldOut && h.ticketSpent(r.Context(), e.ID, pos) {
 		// Someone whose slot ran out starts again at the back of the queue.
 		if no, err = h.queue.Join(r.Context(), e.ID, user, no); err != nil {
 			return 0, nil, err
 		}
+		pos, _ = e.Position(no)
 	}
 	ticket, err := h.tokens.SignTicket(e.ID, user, no)
-	return http.StatusOK, map[string]any{"ticket": ticket, "number": no}, err
+	if !drawn {
+		return http.StatusOK, map[string]any{"ticket": ticket, "drawing": true}, err
+	}
+	return http.StatusOK, map[string]any{"ticket": ticket, "number": pos}, err
 }
 
 // ticketSpent is best effort: when Postgres is busy or down the user keeps the
@@ -322,10 +328,14 @@ func (h *Server) status(r *http.Request) (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	return http.StatusOK, map[string]any{
+	out := map[string]any{
 		"state": e.State, "serving": h.cursors.serving(e), "rate": e.Rate, "gaps": e.Gaps, "sold_out": e.SoldOut,
 		"poll_after": map[string]int{"min_seconds": 2, "max_seconds": 30},
-	}, nil
+	}
+	if e.Draw { // enough for everyone to work out their own position
+		out["draw"] = map[string]any{"done": e.DrawSeed != "", "seed": e.DrawSeed, "to": e.DrawTo}
+	}
+	return http.StatusOK, out, nil
 }
 
 func (h *Server) claim(r *http.Request) (int, any, error) {
@@ -343,7 +353,10 @@ func (h *Server) claim(r *http.Request) (int, any, error) {
 	if err != nil || t.Event != e.ID {
 		return 0, nil, errUnauthorized
 	}
-	if t.No > h.cursors.serving(e) {
+	// From here on the position is the person's number: Postgres knows no other.
+	// A snapshot from before joining may not have the final draw setting.
+	pos, drawn := e.Position(t.No)
+	if !drawn || e.State == store.StateScheduled || pos > h.cursors.serving(e) {
 		return 0, nil, store.ErrNotCalled
 	}
 	wait := time.NewTimer(claimWait)
@@ -356,7 +369,7 @@ func (h *Server) claim(r *http.Request) (int, any, error) {
 	case <-r.Context().Done():
 		return 0, nil, r.Context().Err()
 	}
-	c, err := h.store.Claim(r.Context(), e.ID, t.User, t.No)
+	c, err := h.store.Claim(r.Context(), e.ID, t.User, pos)
 	if err != nil {
 		return 0, nil, err
 	}

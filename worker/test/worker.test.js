@@ -4,7 +4,9 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import { createServer } from "node:http";
 import { after, before, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import { createTestHarness } from "wrangler";
+import { position } from "../src/draw.js";
 
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 const stranger = generateKeyPairSync("ed25519").privateKey;
@@ -15,7 +17,7 @@ function jwt(claims, key = privateKey, header = { alg: "EdDSA", typ: "JWT" }) {
 }
 const ticket = (no, extra) => ({ ev: "sale", no, sub: "u1", aud: ["wr-ticket"], ...extra });
 
-let worker, api, hits, cursor, down;
+let worker, api, hits, cursor, down, draw;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 before(async () => {
@@ -30,7 +32,7 @@ before(async () => {
       };
       if (down) return send(503, { error: "unavailable" });
       if (!req.url.startsWith("/events/sale")) return send(404, { error: "not_found" });
-      if (req.url.endsWith("/status")) return send(200, { state: "open", serving: cursor });
+      if (req.url.endsWith("/status")) return send(200, { state: "open", serving: cursor, gaps: [], draw });
       send(200, { from: "api" });
     });
   });
@@ -44,6 +46,7 @@ beforeEach(async () => {
   hits = [];
   cursor = 100;
   down = false;
+  draw = undefined;
   await worker?.close(); // a fresh server forgets every cached cursor
   worker = createTestHarness({
     workers: [{
@@ -179,4 +182,29 @@ test("unknown events are 404", async () => {
   const r = await get("/events/nope/status");
   assert.equal(r.status, 404);
   await r.text();
+});
+
+test("a draw gives the same positions as the API", () => {
+  const vectors = JSON.parse(readFileSync(new URL("../../internal/store/testdata/draw.json", import.meta.url)));
+  assert.ok(vectors.length > 0);
+  for (const { seed, to, gaps, no, pos } of vectors) {
+    assert.deepEqual(no.map((n) => position(n, { gaps, draw: { done: true, seed, to } })), pos);
+  }
+});
+
+test("with a draw the position decides, not the number", async () => {
+  draw = { done: false, seed: "", to: 0 };
+  assert.equal((await claim(jwt(ticket(1)))).status, 409); // nobody has a position yet
+  draw = { done: true, seed: "0123456789abcdeffedcba9876543210", to: 1000 };
+  await sleep(3200);
+  let called = 0;
+  for (let no = 1; no <= 1000; no += 10) {
+    const expected = position(no, { draw }) <= 100 ? 200 : 409;
+    const r = await claim(jwt(ticket(no)));
+    assert.equal(r.status, expected, `number ${no}`);
+    await r.text();
+    called += expected === 200;
+  }
+  assert.ok(called > 0 && called < 100);
+  assert.equal(claimsAtApi(), called);
 });

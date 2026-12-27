@@ -167,6 +167,7 @@ func run() error {
 		if code, out, _ := state(extra, "open"); code != 409 || out.Error != "system_limit" {
 			return fmt.Errorf("a sale without room opened: %d %s", code, out.Error)
 		}
+		state(extra, "closed")
 		fmt.Println("a sale beyond max_inside is refused")
 	}
 	time.Sleep(3 * time.Second) // the first ranges are installed

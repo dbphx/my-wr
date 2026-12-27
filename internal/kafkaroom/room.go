@@ -249,12 +249,12 @@ func (r *Room) Snapshot(context.Context) (map[string]store.Event, error) {
 	return r.machine.snapshot(time.Now()), nil
 }
 
-// This core exists to be compared and does not know when a number was called.
-var errFixedTurn = fmt.Errorf("%w: fixed_turn needs the Postgres core", store.ErrWrongMode)
+// This core exists to be compared and has neither call times nor a draw.
+var errNotHere = fmt.Errorf("%w: fixed_turn and draw need the Postgres core", store.ErrWrongMode)
 
 func (r *Room) CreateEvent(ctx context.Context, e store.NewEvent) error {
-	if e.FixedTurn {
-		return errFixedTurn
+	if e.FixedTurn || e.Draw {
+		return errNotHere
 	}
 	if err := r.createTopic(ctx, r.joins(e.ID)); err != nil {
 		return err
@@ -264,8 +264,8 @@ func (r *Room) CreateEvent(ctx context.Context, e store.NewEvent) error {
 }
 
 func (r *Room) UpdateEvent(ctx context.Context, id string, p store.Patch) (store.Event, error) {
-	if p.FixedTurn != nil && *p.FixedTurn {
-		return store.Event{}, errFixedTurn
+	if p.FixedTurn != nil && *p.FixedTurn || p.Draw != nil && *p.Draw {
+		return store.Event{}, errNotHere
 	}
 	out, err := r.submit(ctx, command{Op: opPatch, Event: id, Patch: &p})
 	return out.event, err

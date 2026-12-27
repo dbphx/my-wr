@@ -325,3 +325,63 @@ func TestMissedFixedTurnGoesToTheBack(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestDraw(t *testing.T) {
+	e := setup(t, store.ModeInventory, 1)
+	e.want(409, "PATCH", "/admin/events/"+e.ev, "", "admin", map[string]any{"draw": true}) // already open
+	e.ev += "-d"
+	e.want(201, "POST", "/admin/events", "", "admin", map[string]any{
+		"id": e.ev, "mode": "inventory", "capacity": 20, "rate": 20, "hold_seconds": 60, "draw": true})
+	e.want(200, "PATCH", "/admin/events/"+e.ev, "", "admin", map[string]any{"state": "queueing"})
+	t.Cleanup(func() { c := store.StateClosed; e.store.UpdateEvent(ctx, e.ev, store.Patch{State: &c}) })
+	e.tick()
+
+	raw := func(user string) map[string]any {
+		return e.want(200, "POST", "/events/"+e.ev+"/tickets", e.user(user), "", nil)
+	}
+	const people = 100
+	for i := range people {
+		if out := raw(fmt.Sprint("p", i)); out["drawing"] != true || out["number"] != nil {
+			t.Fatal(out)
+		}
+	}
+	e.want(200, "PATCH", "/admin/events/"+e.ev, "", "admin", map[string]any{"state": "open"})
+	early := raw("p0")
+	if out := e.claim(409, early["ticket"].(string)); out["error"] != "not_called" {
+		t.Fatal(out)
+	}
+	if d := e.want(200, "GET", "/events/"+e.ev+"/status", "", "", nil)["draw"].(map[string]any); d["done"] != false || d["seed"] != "" {
+		t.Fatal(d)
+	}
+	e.tick()
+	time.Sleep(cursorTTL)
+
+	seen, won, moved := map[float64]bool{}, 0, 0
+	for i := range people {
+		out := raw(fmt.Sprint("p", i))
+		n := out["number"].(float64)
+		if n < 1 || n > people || seen[n] {
+			t.Fatalf("position %v", n)
+		}
+		seen[n] = true
+		if n != float64(i+1) {
+			moved++
+		}
+		want := 409
+		if n <= 20 {
+			want = 200
+			won++
+		}
+		e.claim(want, out["ticket"].(string)) // tickets from before the draw stay valid
+	}
+	if won != 20 || moved < 80 {
+		t.Fatal(won, moved)
+	}
+	if late := raw("late")["number"]; late != float64(people+1) {
+		t.Fatal(late)
+	}
+	d := e.want(200, "GET", "/events/"+e.ev+"/status", "", "", nil)["draw"].(map[string]any)
+	if d["done"] != true || len(d["seed"].(string)) != 32 || d["to"] != float64(people) {
+		t.Fatal(d)
+	}
+}
