@@ -7,6 +7,8 @@ Khách lấy số, chờ tới lượt, rồi nhận một slot. Mỗi sự ki�
 
 Redis cấp số, Postgres giữ slot. Số không trùng kể cả khi Redis failover; slot không vượt N vì mỗi slot là một dòng trong Postgres. Chi tiết: [thiết kế](docs/superpowers/specs/2026-12-22-waiting-room-design.md).
 
+**[So sánh các cách làm và số đo mới nhất](docs/so-sanh/README.md)**: Nginx, Cloudflare CDN, Cloudflare Worker, và Redis + Postgres, Kafka + Redis.
+
 ## Chạy thử
 
 Cần Docker và Go 1.26.
@@ -63,11 +65,11 @@ make chaos-worker  # thử sự cố, khách đi qua Worker
 
 Khi deploy thật: đặt `ORIGIN` và `TICKET_PUBLIC_KEY` (lấy bằng `waitingroom pubkey`), và chỉ cho Worker truy cập API (ví dụ Cloudflare Tunnel); nếu không, khách có thể bỏ qua Worker. Cloudflare tính phí theo số yêu cầu kể cả khi trả từ bộ nhớ, nên hãy ước tính chi phí hỏi lượt trước một đợt lớn.
 
-Nên dùng Nginx, Cloudflare CDN hay Worker: xem [bảng so sánh](docs/so-sanh-nginx-worker.md), đo lại bằng `make compare` (khoảng 5 phút, tự dựng và tắt cụm).
+Nên dùng Nginx, Cloudflare CDN hay Worker: xem [bảng so sánh](docs/so-sanh/README.md), đo lại bằng `make compare` (khoảng 5 phút, tự dựng và tắt cụm).
 
 ## Bản Kafka + Redis
 
-`make up-kafka` chạy cùng API trên Kafka thay cho Postgres, ở `http://127.0.0.1:18090`. Bản này dùng để so sánh; `make compare-core` đo và gây sự cố trên cả hai bản. Kết quả và lý do vẫn chọn Postgres: [docs/so-sanh-loi.md](docs/so-sanh-loi.md).
+`make up-kafka` chạy cùng API trên Kafka thay cho Postgres, ở `http://127.0.0.1:18090`. Bản này dùng để so sánh; `make compare-core` đo và gây sự cố trên cả hai bản. Kết quả và lý do vẫn chọn Postgres: [bảng so sánh](docs/so-sanh/README.md#2-lõi-phát-số-và-giữ-chỗ).
 
 ## Luồng tích hợp
 
@@ -114,6 +116,8 @@ Hệ thống chính phải từ chối pass hết hạn; nếu không, số ngư
 Khi chạy thật: Postgres cần synchronous replication (nếu không, failover có thể làm mất giao dịch cuối), Redis tự vận hành phiên bản 7 trở lên cho phép `INFO` trong Lua, và không mở `/metrics` ra ngoài.
 
 ## Số đo
+
+Đo ngày 2026-12-23 qua cổng Docker trên macOS nên thấp hơn; số mới nằm trong [bảng so sánh](docs/so-sanh/README.md).
 
 Apple M1 Pro 8 nhân, toàn bộ cụm và công cụ tạo tải chạy chung một máy, trong lúc máy còn chạy nhiều container khác. Đây là mức sàn để so sánh, không phải giới hạn của hệ thống.
 

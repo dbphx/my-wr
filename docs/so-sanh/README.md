@@ -1,0 +1,135 @@
+# So sánh các cách làm phòng chờ
+
+Có hai lựa chọn độc lập với nhau:
+
+1. **Lớp phía trước:** Nginx, Cloudflare CDN hay Cloudflare Worker.
+2. **Lõi phát số và giữ chỗ:** Redis + Postgres hay Kafka + Redis.
+
+## Kết luận
+
+| Tình huống | Lớp phía trước | Lõi |
+|---|---|---|
+| Nội bộ, ít khách | Nginx | Redis + Postgres |
+| Bán thường ngày, công khai | CDN + Cache Rule | Redis + Postgres |
+| Mở bán lớn, đông và khó đoán | Worker | Redis + Postgres |
+| Đã vận hành sẵn Kafka và nhiều hệ thống cần đọc từng lượt | tùy lượng khách | cân nhắc Kafka + Redis |
+
+Mọi cách đều **không trùng số và không bán lố** trong tất cả các lượt đo, kể cả khi gây sự cố. Lớp phía trước chỉ giúp chịu tải; API luôn kiểm tra lại vé và số.
+
+> Mọi số dưới đây đo ngày 2026-12-27 trên **một máy M1 Pro**, chạy chung với công cụ tạo tải và nhiều container khác. Cloudflare là **giả lập**, chưa deploy thật. Chỉ nên so tương đối giữa các cột. Mỗi ô có hai số là hai lượt đo.
+
+## 1. Lớp phía trước
+
+```
+Nginx:   khách ──> Nginx ──> API
+CDN:     khách ──> Cloudflare CDN (nhớ trạng thái 1 giây) ──> Nginx ──> API
+Worker:  khách ──> Cloudflare Worker (hiểu vé, chặn sớm) ──> Nginx ──> API
+```
+
+| | Nginx | CDN | Worker |
+|---|---|---|---|
+| Nhớ số đang gọi | có | có, mỗi trung tâm dữ liệu nhớ riêng | có, chung một nguồn (Durable Object) |
+| Chặn vé giả và người chưa tới lượt | không, API phải chặn | không, API phải chặn | **có** |
+| Khi đông khách | tự thêm máy | Cloudflare lo | Cloudflare lo |
+| Chi phí | máy chủ cố định | theo gói | theo số yêu cầu, tăng theo số khách và nhịp hỏi |
+| Vận hành | đơn giản nhất | thêm vài quy tắc trên Cloudflare | thêm code và khóa phải quản lý |
+
+### Số đo
+
+20.000 người, 3.000 suất, 200 kết nối. Ai cũng thử nhận chỗ một lần khi chưa tới lượt.
+
+| | Nginx | CDN (2 cache) | Worker (4 tiến trình) |
+|---|---|---|---|
+| Số trùng / suất cấp lố | 0 / 0 | 0 / 0 | 0 / 0 |
+| Lượt nhận chỗ tới API | 23.000 | 23.000 | **3.000** |
+| Lượt hỏi trạng thái tới API, trong 16–20 giây | 8 và 8 | 13 và 13 | 49 và 43 |
+| Trả trạng thái mỗi giây | 83.500 và 84.400 | 83.600 và 82.000 | 51.900 và 54.000 |
+| Từ chối người chưa tới lượt mỗi giây | 34.100 và 33.700 | 27.500 và 26.100 | 28.900 và 27.600 |
+| Lấy số mỗi giây | **21.600 và 21.500** | 18.400 và 19.000 | 11.500 và 11.900 |
+| Độ trễ lấy số, p50 | 8,0 và 8,3 ms | 9,6 và 9,4 ms | 15,3 và 14,9 ms |
+| Khách thấy số đang gọi trễ, trung vị | 0,86 và 0,83 giây | 0,83 và 0,81 giây | 0,18 và 0,88 giây |
+| Khách thấy số đang gọi trễ, lớn nhất | 1,8 và 1,8 giây | 1,8 và 1,8 giây | 0,3 và 1,0 giây |
+
+| Khi tắt | Nginx | CDN | Worker |
+|---|---|---|---|
+| Cả hai API: còn xem được trạng thái | có | không (504) | có |
+| Cả API và Nginx | không | không (504) | **có** |
+
+### Cách đọc
+
+- **Đáng tin nhất** là số yêu cầu tới API, vì nó do cách hoạt động quyết định chứ không do máy nhanh hay chậm.
+- **Tốc độ của Worker không phải tốc độ của Cloudflare.** Ở đây nó là 4 tiến trình `workerd` một luồng, tranh CPU với cả hệ thống. Ngày 26/12, một tiến trình trả được 18.100–19.000 trạng thái/giây.
+- Mỗi tiến trình Worker ở đây có Durable Object riêng nên API bị hỏi nhiều hơn. Trên Cloudflare, một sự kiện chỉ có một Durable Object, tức khoảng 1 lượt/giây.
+- **Trung vị độ trễ hiển thị thay đổi theo từng lần chạy**, nên không dùng để chọn. Ngày 26/12 Nginx là 0,46–0,48 giây, còn Worker từ 0,05 tới 0,98 giây.
+- CDN giả lập không trả bản cũ khi máy chủ lỗi. CDN thật tùy cấu hình, chưa thử.
+- Chưa đo lợi ích chính của Cloudflare: chạy ở nhiều nơi gần khách.
+
+### Cấu hình Cloudflare cho cách CDN
+
+Chưa thử trên Cloudflare thật.
+
+1. Cloudflare Tunnel trỏ vào Nginx, đóng cổng ra ngoài.
+2. Cache Rule cho `/events/*/status`: cho phép cache, theo header của máy chủ (API gửi `max-age=1`). Mặc định Cloudflare không cache JSON.
+3. Transform Rule cho cùng đường dẫn: thêm header `X-WR-Edge: 1` khi gửi về máy chủ, để Nginx không cache thêm lần nữa. Thiếu bước này, số đang gọi hiện trễ 2,4 giây (trung vị, đo ngày 26/12).
+
+Cách chạy Worker: xem [README chính](../../README.md#worker-cloudflare).
+
+## 2. Lõi phát số và giữ chỗ
+
+| | Redis + Postgres | Kafka + Redis |
+|---|---|---|
+| Số thứ tự | Redis đếm trong dải đã giữ trước ở Postgres | offset trong topic 1 partition của sự kiện |
+| Giữ suất | mỗi suất một dòng Postgres, có khóa | log lệnh trong Kafka, mọi API áp dụng theo cùng thứ tự |
+| Bản gốc của dữ liệu | Postgres, xem được bằng SQL | Kafka, 3 bản sao |
+
+### Số đo
+
+100.000 người, 10.000 suất, 500 kết nối, 2 API, đi qua Nginx.
+
+| | Redis + Postgres | Kafka + Redis |
+|---|---|---|
+| Số trùng / suất cấp lố | 0 / 0 | 0 / 0 |
+| Lấy số mỗi giây | **25.400 và 24.800** | 16.000 và 16.100 |
+| Độ trễ lấy số, p50 | **17 và 17 ms** | 29 và 28 ms |
+| Độ trễ lấy số, p99 | **57 và 67 ms** | 85 và 72 ms |
+| Nhận và xác nhận suất mỗi giây | 1.220 và 1.180 | **1.260 và 1.700** |
+| Độ trễ nhận suất, p99 | 1,4 và 1,4 giây | **0,6 và 0,5 giây** |
+| Bộ nhớ cả cụm | **605 và 635 MiB** | 1.674 và 1.786 MiB |
+
+### Khi có sự cố
+
+8.000 người vào trong 35 giây, 1.500 suất, mỗi lõi hai lượt. Cả bốn lượt: 0 số trùng, bán đúng 1.500.
+
+| | Redis + Postgres | Kafka + Redis |
+|---|---|---|
+| Đã tắt giữa lúc bán | Redis master, controller đang gọi số, 1 API | Redis master, API đang gọi số, broker dẫn đầu log lệnh |
+| Phục hồi | cấp dải số mới, bỏ trống phần cũ | đọc lại khoảng 1.650 lượt lấy số trong 17 và 20 ms |
+| Chưa thử tắt | Postgres (mô hình chỉ có 1 máy) | 2 broker cùng lúc |
+
+### Vì sao chọn Redis + Postgres
+
+Lấy số nhanh hơn khoảng 1,6 lần, đúng lúc đợt mở bán dồn tải nhất; tốn khoảng một phần ba bộ nhớ; và ít thành phần phải vận hành hơn.
+
+Bản Kafka là để so sánh, chưa đủ cho vận hành thật:
+
+- API đọc lại toàn bộ log lệnh khi khởi động, chưa có bản chụp trạng thái.
+- Mọi API giữ toàn bộ suất và vé đã dùng trong bộ nhớ.
+- Mọi sự kiện chung một log lệnh, mỗi sự kiện thêm một topic, chưa có dọn dẹp.
+- Một người bấm hai lần cùng lúc có thể làm bỏ phí một số; số đó không cấp cho ai khác.
+
+Độ bền hai bên không ngang nhau: Kafka chờ ít nhất 2 trên 3 bản sao nhưng không ép ghi đĩa từng lượt; Postgres ép ghi đĩa nhưng mô hình thử chỉ có 1 máy. Thêm bản sao đồng bộ sẽ làm nhận suất chậm hơn số ở trên.
+
+## Trước khi chạy thật
+
+1. Postgres có bản sao đồng bộ, và đã thử chuyển sang bản dự phòng.
+2. Đo tải trên hạ tầng thật, máy tạo tải riêng.
+3. Deploy thử lên Cloudflare thật.
+
+## Đo lại
+
+```sh
+WORKERS=4 make compare   # lớp phía trước, khoảng 5 phút
+make compare-core        # hai lõi, kèm gây sự cố, khoảng 6 phút
+```
+
+Hai lệnh tự dựng cụm và tắt cụm sau khi xong. Đừng chạy cùng lúc, chúng sẽ tranh CPU của nhau.
