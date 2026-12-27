@@ -2,14 +2,20 @@
 #   docker compose -f compose.yml -f compose.cloudflare.yml ...
 # cdn-1 and cdn-2 act as two data centers with a Cache Rule on the status URL;
 # worker runs the Worker in workerd, Cloudflare's open-source runtime.
+# nginx-n is the usual nginx with PROCS worker processes instead of one per core.
 x-cdn: &cdn
   image: nginx:1.27-alpine
-  volumes: ["./deploy/cdn.conf:/etc/nginx/nginx.conf:ro"]
+  environment: { PROCS: "${PROCS:-auto}" }
+  command: ["sh", "-c", "sed \"s/^worker_processes .*/worker_processes $$PROCS;/\" /front.conf > /etc/nginx/nginx.conf && exec nginx -g 'daemon off;'"]
+  volumes: ["./deploy/cdn.conf:/front.conf:ro"]
   depends_on: [nginx]
   networks: [wr]
 services:
   cdn-1: *cdn
   cdn-2: *cdn
+  nginx-n:
+    <<: *cdn
+    volumes: ["./deploy/nginx.conf:/front.conf:ro"]
   worker:
     build: ./worker
     image: my-wr-worker:dev

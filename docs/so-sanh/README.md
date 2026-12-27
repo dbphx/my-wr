@@ -52,6 +52,35 @@ Worker:  khách ──> Cloudflare Worker (hiểu vé, chặn sớm) ──> Ngi
 
 Từ 1 lên 4 tiến trình, Worker trả trạng thái nhanh hơn khoảng 2,7 lần, từ chối nhanh hơn 3,7 lần, lấy số nhanh hơn 1,4 lần. Bản 1 tiến trình đo trong một lần chạy riêng, sau các bản còn lại.
 
+### Vì sao Nginx và CDN để 23.000 yêu cầu tới API
+
+Bài đo có 20.000 người, mỗi người bấm nhận chỗ một lần **khi chưa tới lượt**, rồi 3.000 người mua thật.
+
+```
+Nginx, CDN:  20.000 bấm sớm + 3.000 mua thật = 23.000 tới API
+Worker:      20.000 bấm sớm bị chặn, còn     =  3.000 tới API
+```
+
+Nginx và CDN không đọc được số trên vé nên phải hỏi API, và API từ chối 20.000 lượt đó. Chúng cũng không thể cache câu trả lời, vì mỗi người có vé khác nhau. Con số này không phụ thuộc cấu hình hay số tiến trình.
+
+### Khi số tiến trình bằng nhau
+
+Ở bảng trên, Nginx và CDN chạy một tiến trình cho mỗi nhân CPU (8), nhiều hơn Worker. Bảng này cho cả ba số tiến trình bằng nhau (`PROCS=1` và `PROCS=4`; CDN dùng một cache, phía sau vẫn là Nginx đầy đủ).
+
+| Mỗi giây | Tiến trình | Nginx | CDN | Worker |
+|---|---|---|---|---|
+| Trả trạng thái | 1 | **57.900 và 56.100** | 53.300 và 56.000 | 20.200 và 20.200 |
+| | 4 | 63.600 và 80.500 | **71.600 và 80.900** | 44.000 và 44.900 |
+| Từ chối người chưa tới lượt | 1 | **32.900 và 34.700** | 30.600 và 30.000 | 7.900 và 8.800 |
+| | 4 | **32.300 và 29.700** | 19.000 và 25.500 | 23.800 và 20.700 |
+| Lấy số | 1 | **21.100 và 21.900** | 18.700 và 19.600 | 8.100 và 9.100 |
+| | 4 | **21.900 và 21.100** | 7.700 và 17.000 | 8.600 và 9.100 |
+| Lượt nhận chỗ tới API | 1 và 4 | 23.000 | 23.000 | **3.000** |
+
+- Cùng số tiến trình, Nginx vẫn nhanh hơn Worker: khoảng 2,8 lần khi trả trạng thái với 1 tiến trình. Nginx là chương trình C chuyên chuyển tiếp; Worker chạy JavaScript và kiểm tra chữ ký từng vé.
+- Khi từ chối, Nginx nhanh vì đẩy việc cho hai API, dùng thêm CPU của API. Worker tự làm hết.
+- Lượt đo 4 tiến trình dao động nhiều (CDN lấy số 7.700 rồi 17.000), nên đừng dựa vào chênh lệch nhỏ.
+
 | Khi tắt | Nginx | CDN | Worker |
 |---|---|---|---|
 | Cả hai API: còn xem được trạng thái | có | không (504) | có |
@@ -132,6 +161,7 @@ Bản Kafka là để so sánh, chưa đủ cho vận hành thật:
 ```sh
 WORKERS=4 make compare   # lớp phía trước, khoảng 5 phút
 WORKERS=1 MODES="worker worker" make compare   # chỉ Worker 1 tiến trình
+PROCS=4 make compare     # cả ba cùng 4 tiến trình, khoảng 3 phút
 make compare-core        # hai lõi, kèm gây sự cố, khoảng 6 phút
 ```
 
