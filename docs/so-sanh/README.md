@@ -38,17 +38,19 @@ Worker:  khách ──> Cloudflare Worker (hiểu vé, chặn sớm) ──> Ngi
 
 20.000 người, 3.000 suất, 200 kết nối. Ai cũng thử nhận chỗ một lần khi chưa tới lượt.
 
-| | Nginx | CDN (2 cache) | Worker (4 tiến trình) |
-|---|---|---|---|
-| Số trùng / suất cấp lố | 0 / 0 | 0 / 0 | 0 / 0 |
-| Lượt nhận chỗ tới API | 23.000 | 23.000 | **3.000** |
-| Lượt hỏi trạng thái tới API, trong 16–20 giây | 8 và 8 | 13 và 13 | 49 và 43 |
-| Trả trạng thái mỗi giây | 83.500 và 84.400 | 83.600 và 82.000 | 51.900 và 54.000 |
-| Từ chối người chưa tới lượt mỗi giây | 34.100 và 33.700 | 27.500 và 26.100 | 28.900 và 27.600 |
-| Lấy số mỗi giây | **21.600 và 21.500** | 18.400 và 19.000 | 11.500 và 11.900 |
-| Độ trễ lấy số, p50 | 8,0 và 8,3 ms | 9,6 và 9,4 ms | 15,3 và 14,9 ms |
-| Khách thấy số đang gọi trễ, trung vị | 0,86 và 0,83 giây | 0,83 và 0,81 giây | 0,18 và 0,88 giây |
-| Khách thấy số đang gọi trễ, lớn nhất | 1,8 và 1,8 giây | 1,8 và 1,8 giây | 0,3 và 1,0 giây |
+| | Nginx | CDN (2 cache) | Worker, 1 tiến trình | Worker, 4 tiến trình |
+|---|---|---|---|---|
+| Số trùng / suất cấp lố | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Lượt nhận chỗ tới API | 23.000 | 23.000 | **3.000** | **3.000** |
+| Lượt hỏi trạng thái tới API, trong 16–21 giây | 8 và 8 | 13 và 13 | 17 và 16 | 49 và 43 |
+| Trả trạng thái mỗi giây | 83.500 và 84.400 | 83.600 và 82.000 | 19.500 và 20.100 | 51.900 và 54.000 |
+| Từ chối người chưa tới lượt mỗi giây | 34.100 và 33.700 | 27.500 và 26.100 | 6.900 và 8.200 | 28.900 và 27.600 |
+| Lấy số mỗi giây | **21.600 và 21.500** | 18.400 và 19.000 | 8.300 và 8.400 | 11.500 và 11.900 |
+| Độ trễ lấy số, p50 | 8,0 và 8,3 ms | 9,6 và 9,4 ms | 22,9 và 22,9 ms | 15,3 và 14,9 ms |
+| Khách thấy số đang gọi trễ, trung vị | 0,86 và 0,83 giây | 0,83 và 0,81 giây | 0,31 và 0,86 giây | 0,18 và 0,88 giây |
+| Khách thấy số đang gọi trễ, lớn nhất | 1,8 và 1,8 giây | 1,8 và 1,8 giây | 0,4 và 0,9 giây | 0,3 và 1,0 giây |
+
+Từ 1 lên 4 tiến trình, Worker trả trạng thái nhanh hơn khoảng 2,7 lần, từ chối nhanh hơn 3,7 lần, lấy số nhanh hơn 1,4 lần. Bản 1 tiến trình đo trong một lần chạy riêng, sau các bản còn lại.
 
 | Khi tắt | Nginx | CDN | Worker |
 |---|---|---|---|
@@ -58,7 +60,7 @@ Worker:  khách ──> Cloudflare Worker (hiểu vé, chặn sớm) ──> Ngi
 ### Cách đọc
 
 - **Đáng tin nhất** là số yêu cầu tới API, vì nó do cách hoạt động quyết định chứ không do máy nhanh hay chậm.
-- **Tốc độ của Worker không phải tốc độ của Cloudflare.** Ở đây nó là 4 tiến trình `workerd` một luồng, tranh CPU với cả hệ thống. Ngày 26/12, một tiến trình trả được 18.100–19.000 trạng thái/giây.
+- **Tốc độ của Worker không phải tốc độ của Cloudflare.** Ở đây nó là 1 hoặc 4 tiến trình `workerd`, mỗi tiến trình một luồng, tranh CPU với cả hệ thống. Cloudflare tự tăng số Worker, không có thiết lập này.
 - Mỗi tiến trình Worker ở đây có Durable Object riêng nên API bị hỏi nhiều hơn. Trên Cloudflare, một sự kiện chỉ có một Durable Object, tức khoảng 1 lượt/giây.
 - **Trung vị độ trễ hiển thị thay đổi theo từng lần chạy**, nên không dùng để chọn. Ngày 26/12 Nginx là 0,46–0,48 giây, còn Worker từ 0,05 tới 0,98 giây.
 - CDN giả lập không trả bản cũ khi máy chủ lỗi. CDN thật tùy cấu hình, chưa thử.
@@ -129,7 +131,8 @@ Bản Kafka là để so sánh, chưa đủ cho vận hành thật:
 
 ```sh
 WORKERS=4 make compare   # lớp phía trước, khoảng 5 phút
+WORKERS=1 MODES="worker worker" make compare   # chỉ Worker 1 tiến trình
 make compare-core        # hai lõi, kèm gây sự cố, khoảng 6 phút
 ```
 
-Hai lệnh tự dựng cụm và tắt cụm sau khi xong. Đừng chạy cùng lúc, chúng sẽ tranh CPU của nhau.
+Các lệnh tự dựng cụm và tắt cụm sau khi xong. Đừng chạy cùng lúc, chúng sẽ tranh CPU của nhau.
