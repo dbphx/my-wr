@@ -1,10 +1,17 @@
 # Sửa file này rồi chạy `make apply`. Không cần khởi động lại.
+# Giới hạn chung cho mọi sự kiện cộng lại. 0 là không giới hạn.
+# Xóa cả mục này nếu muốn `make apply` giữ nguyên giới hạn đã đặt qua API.
+system:
+  max_inside: 0        # tổng số người bên trong của các sự kiện mode session
+  max_rate: 0          # tổng số được gọi mỗi giây
+
 events:
   - id: demo
     mode: session      # giới hạn số người ở bên trong cùng lúc
     capacity: 10       # hệ thống chịu được tối đa 10 người
     rate: 10           # gọi tối đa bao nhiêu số mỗi giây
     hold_seconds: 60   # không gửi heartbeat trong thời gian này thì mất chỗ
+    fixed_turn: false  # true: hold_seconds tính từ lúc được gọi, heartbeat không gia hạn
     state: open        # scheduled | queueing | open | paused | closed
 
 # Chỉ dùng cho `make demo`.

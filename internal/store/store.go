@@ -46,6 +46,7 @@ var (
 	ErrWrongMode        = errors.New("operation not supported by the event mode")
 	ErrBadTransition    = errors.New("state transition not allowed")
 	ErrStaleEpoch       = errors.New("stale epoch")
+	ErrFixedTurn        = errors.New("a fixed turn cannot be extended")
 )
 
 // CapacityError reports the lowest capacity currently possible.

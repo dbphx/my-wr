@@ -288,3 +288,40 @@ func TestStatusReadsCursorFromRedis(t *testing.T) {
 		t.Fatalf("serving %v", got)
 	}
 }
+
+func TestSystemLimits(t *testing.T) {
+	e := setup(t, store.ModeSession, 5)
+	t.Cleanup(func() { e.store.SetLimits(ctx, store.Limits{}) })
+	e.want(401, "GET", "/admin/system", "", "partner", nil)
+	e.want(401, "PUT", "/admin/system", "", "", map[string]any{"max_inside": 1, "max_rate": 1})
+	e.want(400, "PUT", "/admin/system", "", "admin", map[string]any{"max_rate": 1})
+	e.want(400, "PUT", "/admin/system", "", "admin", map[string]any{"max_inside": -1, "max_rate": 1})
+	if out := e.want(409, "PUT", "/admin/system", "", "admin", map[string]any{"max_inside": 1, "max_rate": 1}); out["error"] != "system_limit" {
+		t.Fatal(out)
+	}
+	e.want(200, "PUT", "/admin/system", "", "admin", map[string]any{"max_inside": 100000, "max_rate": 7})
+	code, out, h := e.do("GET", "/admin/system", "", "admin", nil)
+	if code != 200 || out["max_rate"] != 7.0 || h.Get("Cache-Control") != "no-store" {
+		t.Fatal(code, out, h)
+	}
+}
+
+func TestMissedFixedTurnGoesToTheBack(t *testing.T) {
+	e := setup(t, store.ModeSession, 5)
+	e.want(200, "PATCH", "/admin/events/"+e.ev, "", "admin", map[string]any{"fixed_turn": true})
+	ticket, first := e.join("late")
+	e.tick()
+	e.sql(`UPDATE calls SET at=now()-interval '61 seconds' WHERE event_id=$1`, e.ev)
+	if out := e.claim(410, ticket); out["error"] != "claim_expired" {
+		t.Fatal(out)
+	}
+	ticket, second := e.join("late")
+	if second <= first {
+		t.Fatalf("number %v after %v", second, first)
+	}
+	e.tick()
+	id := e.claim(200, ticket)["claim_id"].(string)
+	if out := e.want(409, "POST", "/claims/"+id+"/heartbeat", "", "partner", nil); out["error"] != "fixed_turn" {
+		t.Fatal(out)
+	}
+}

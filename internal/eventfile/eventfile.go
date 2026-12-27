@@ -15,8 +15,9 @@ import (
 )
 
 type File struct {
-	Events []Event `yaml:"events"`
-	Demo   Demo    `yaml:"demo"`
+	System *store.Limits `yaml:"system"` // left as it is when missing
+	Events []Event       `yaml:"events"`
+	Demo   Demo          `yaml:"demo"`
 }
 
 type Event struct {
@@ -25,6 +26,7 @@ type Event struct {
 	Capacity    int    `yaml:"capacity"`
 	Rate        int    `yaml:"rate"`
 	HoldSeconds int    `yaml:"hold_seconds"`
+	FixedTurn   bool   `yaml:"fixed_turn"`
 	State       string `yaml:"state"`
 }
 
@@ -50,6 +52,7 @@ func Load(path string) (File, error) {
 		return f, fmt.Errorf("%s: no events", path)
 	}
 	seen := map[string]bool{}
+	inside := 0
 	for _, e := range f.Events {
 		err := errors.Join(e.create().Validate(), e.patch().Validate())
 		if seen[e.ID] {
@@ -59,35 +62,41 @@ func Load(path string) (File, error) {
 			return f, fmt.Errorf("%s: event %q: %w", path, e.ID, err)
 		}
 		seen[e.ID] = true
+		if e.Mode == store.ModeSession && e.State != store.StateScheduled && e.State != store.StateClosed {
+			inside += e.Capacity
+		}
+	}
+	if f.System != nil {
+		err := f.System.Validate()
+		if m := f.System.MaxInside; err == nil && m > 0 && inside > m {
+			err = &store.LimitError{Needed: inside, Max: m}
+		}
+		if err != nil {
+			return f, fmt.Errorf("%s: system: %w", path, err)
+		}
 	}
 	return f, nil
 }
 
 func (e Event) create() store.NewEvent {
-	return store.NewEvent{ID: e.ID, Mode: e.Mode, Capacity: e.Capacity, Rate: e.Rate, HoldSeconds: e.HoldSeconds}
+	return store.NewEvent{ID: e.ID, Mode: e.Mode, Capacity: e.Capacity, Rate: e.Rate, HoldSeconds: e.HoldSeconds, FixedTurn: e.FixedTurn}
 }
 
 func (e Event) patch() store.Patch {
-	return store.Patch{State: &e.State, Capacity: &e.Capacity, Rate: &e.Rate, HoldSeconds: &e.HoldSeconds}
+	return store.Patch{State: &e.State, Capacity: &e.Capacity, Rate: &e.Rate, HoldSeconds: &e.HoldSeconds, FixedTurn: &e.FixedTurn}
 }
 
-// Apply creates missing events and updates the others. Events that are not in
-// the file are left alone.
+// Apply creates missing events and updates the others, all or nothing. Events
+// that are not in the file are left alone.
 func (f File) Apply(ctx context.Context, s *store.Store) error {
+	wanted := make([]store.Wanted, len(f.Events))
+	for i, e := range f.Events {
+		wanted[i] = store.Wanted{New: e.create(), Patch: e.patch()}
+	}
+	if err := s.Apply(ctx, f.System, wanted); err != nil {
+		return err
+	}
 	for _, e := range f.Events {
-		if err := s.CreateEvent(ctx, e.create()); err != nil && !errors.Is(err, store.ErrExists) {
-			return fmt.Errorf("event %q: %w", e.ID, err)
-		}
-		now, err := s.GetEvent(ctx, e.ID)
-		if err == nil && now.Mode != e.Mode {
-			err = fmt.Errorf("mode is %s and cannot change; use a new id", now.Mode)
-		}
-		if err == nil {
-			_, err = s.UpdateEvent(ctx, e.ID, e.patch())
-		}
-		if err != nil {
-			return fmt.Errorf("event %q: %w", e.ID, err)
-		}
 		slog.Info("event applied", "event", e.ID, "mode", e.Mode, "capacity", e.Capacity, "state", e.State)
 	}
 	return nil

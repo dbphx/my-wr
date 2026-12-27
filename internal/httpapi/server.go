@@ -49,6 +49,12 @@ type Store interface {
 	Release(ctx context.Context, claimID string) (store.Claim, error)
 }
 
+// limiter is a Store with limits shared by all events.
+type limiter interface {
+	Limits(ctx context.Context) (store.Limits, error)
+	SetLimits(ctx context.Context, l store.Limits) error
+}
+
 // Queue hands out numbers and knows the last one called.
 type Queue interface {
 	Join(ctx context.Context, event, user string, replace int64) (int64, error)
@@ -86,6 +92,10 @@ func New(s Store, q Queue, t *token.Service, cfg Config) *Server {
 	h.handle("POST /claims/{id}/release", h.partner(s.Release))
 	h.handle("POST /admin/events", h.createEvent)
 	h.handle("PATCH /admin/events/{id}", h.updateEvent)
+	if l, ok := s.(limiter); ok {
+		h.handle("GET /admin/system", h.systemLimits(l))
+		h.handle("PUT /admin/system", h.setSystemLimits(l))
+	}
 	h.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	h.mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		// Stale data is still useful; only an instance that never loaded any is not ready.
@@ -161,6 +171,7 @@ var known = []struct {
 	{store.ErrExpired, &apiError{code: 410, name: "claim_expired"}},
 	{store.ErrAlreadyConfirmed, &apiError{code: 409, name: "already_confirmed"}},
 	{store.ErrWrongMode, &apiError{code: 409, name: "wrong_mode"}},
+	{store.ErrFixedTurn, &apiError{code: 409, name: "fixed_turn"}},
 	{store.ErrBadTransition, &apiError{code: 409, name: "bad_transition"}},
 	{queue.ErrRecovering, &apiError{code: 503, name: "recovering", retry: 2}},
 	{queue.ErrExhausted, &apiError{code: 503, name: "recovering", retry: 2}},
@@ -176,6 +187,10 @@ func toAPIError(err error) *apiError {
 	var ce *store.CapacityError
 	if errors.As(err, &ce) {
 		return &apiError{code: 409, name: "capacity_in_use", extra: map[string]any{"min_capacity": ce.Min}}
+	}
+	var le *store.LimitError
+	if errors.As(err, &le) {
+		return &apiError{code: 409, name: "system_limit", extra: map[string]any{"needed": le.Needed, "max_inside": le.Max}}
 	}
 	for _, k := range known {
 		if errors.Is(err, k.err) {
@@ -219,7 +234,7 @@ func (h *Server) handle(pattern string, fn handler) {
 			}
 			code, body = ae.code, out
 		}
-		if r.Method == http.MethodGet && (code == http.StatusOK || code == http.StatusNotFound) {
+		if r.Method == http.MethodGet && !strings.Contains(pattern, " /admin/") && (code == http.StatusOK || code == http.StatusNotFound) {
 			w.Header().Set("Cache-Control", "public, max-age=1")
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -408,4 +423,37 @@ func (h *Server) updateEvent(r *http.Request) (int, any, error) {
 	}
 	h.Refresh(r.Context())
 	return http.StatusOK, e, nil
+}
+
+func (h *Server) systemLimits(s limiter) handler {
+	return func(r *http.Request) (int, any, error) {
+		if !allowed(r, h.cfg.AdminKey) {
+			return 0, nil, errUnauthorized
+		}
+		l, err := s.Limits(r.Context())
+		return http.StatusOK, l, err
+	}
+}
+
+func (h *Server) setSystemLimits(s limiter) handler {
+	return func(r *http.Request) (int, any, error) {
+		if !allowed(r, h.cfg.AdminKey) {
+			return 0, nil, errUnauthorized
+		}
+		var in struct { // both are required: a forgotten one must not lift a limit
+			MaxInside *int `json:"max_inside"`
+			MaxRate   *int `json:"max_rate"`
+		}
+		if err := decode(r, &in); err != nil {
+			return 0, nil, err
+		}
+		if in.MaxInside == nil || in.MaxRate == nil {
+			return 0, nil, badRequest("max_inside and max_rate are required")
+		}
+		l := store.Limits{MaxInside: *in.MaxInside, MaxRate: *in.MaxRate}
+		if err := l.Validate(); err != nil {
+			return 0, nil, badRequest(err.Error())
+		}
+		return http.StatusOK, l, s.SetLimits(r.Context(), l)
+	}
 }

@@ -36,6 +36,7 @@ type Controller struct {
 	mu     sync.Mutex
 	pacers map[string]*Pacer
 	stats  time.Time
+	ticks  int
 }
 
 func New(s *store.Store, q *queue.Queue, cfg Config) *Controller {
@@ -69,9 +70,14 @@ func (c *Controller) lead(ctx context.Context) error {
 		defer cancel()
 		leader.Resign(rctx)
 	}()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
+		// Waiting a full second after the last call, by this leader or the one
+		// before, keeps the shared rate within any second. A ticker would catch up
+		// after a slow tick and call twice in a row.
+		sleep(ctx, interval)
+		if ctx.Err() != nil {
+			return nil
+		}
 		cctx, cancel := context.WithTimeout(ctx, tickTimeout)
 		err := leader.Check(cctx)
 		cancel()
@@ -80,11 +86,6 @@ func (c *Controller) lead(ctx context.Context) error {
 		}
 		if err := c.Tick(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("tick", "err", err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
 		}
 	}
 }
@@ -104,20 +105,56 @@ func (c *Controller) Tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	limits, err := c.store.Limits(lctx)
+	if err != nil {
+		return err
+	}
 	c.forgetInactive(events)
 	withStats := time.Since(c.stats) >= statsEvery
 	if withStats {
 		c.stats = time.Now()
 	}
+	failed := func(e store.Event, err error) {
+		if err != nil {
+			metrics.TickErrors.WithLabelValues(e.ID).Inc()
+			slog.Warn("event tick", "event", e.ID, "err", err)
+		}
+	}
+	plans := make([]plan, len(events))
 	var g errgroup.Group
 	g.SetLimit(parallel)
-	for _, e := range events {
+	if limits.MaxRate > 0 {
+		// The rate can only be shared once it is known what every event wants.
+		for i, e := range events {
+			g.Go(func() error {
+				tctx, cancel := context.WithTimeout(ctx, tickTimeout)
+				defer cancel()
+				var err error
+				plans[i], err = c.plan(tctx, e)
+				failed(e, err)
+				return nil
+			})
+		}
+		g.Wait()
+		want := make([]int, len(plans))
+		for i, p := range plans {
+			want[i] = p.n
+		}
+		c.ticks++
+		for i, n := range share(want, limits.MaxRate, c.ticks) {
+			plans[i].n = n
+		}
+	}
+	for i, e := range events {
 		g.Go(func() error {
 			tctx, cancel := context.WithTimeout(ctx, tickTimeout)
 			defer cancel()
-			if err := c.tickEvent(tctx, e); err != nil {
-				metrics.TickErrors.WithLabelValues(e.ID).Inc()
-				slog.Warn("event tick", "event", e.ID, "err", err)
+			if limits.MaxRate > 0 {
+				if plans[i].ok {
+					failed(e, c.call(tctx, plans[i]))
+				}
+			} else {
+				failed(e, c.tickEvent(tctx, e))
 			}
 			if withStats {
 				if counts, err := c.store.SlotCounts(tctx, e.ID); err == nil {
@@ -157,10 +194,44 @@ func (c *Controller) pacer(id string) *Pacer {
 	return p
 }
 
+// plan is what one event is about to call.
+type plan struct {
+	event store.Event
+	n     int  // people to call
+	ok    bool // false when Postgres could not be asked; nothing is called then
+}
+
 func (c *Controller) tickEvent(ctx context.Context, e store.Event) error {
-	// Numbers already issued are still called when Redis is unavailable.
-	e, redisErr := c.syncRedis(ctx, e)
-	return errors.Join(redisErr, c.advance(ctx, e))
+	p, err := c.plan(ctx, e)
+	if p.ok {
+		err = errors.Join(err, c.call(ctx, p))
+	}
+	return err
+}
+
+// share divides budget as evenly as the wishes allow. The odd ones left over
+// start at a different event every time.
+func share(want []int, budget, first int) []int {
+	out := make([]int, len(want))
+	for budget > 0 {
+		hungry := 0
+		for i := range want {
+			if out[i] < want[i] {
+				hungry++
+			}
+		}
+		if hungry == 0 {
+			break
+		}
+		each := max(1, budget/hungry)
+		for k := range want {
+			i := (first + k) % len(want)
+			n := min(each, want[i]-out[i], budget)
+			out[i] += n
+			budget -= n
+		}
+	}
+	return out
 }
 
 // redisCtx bounds one step on Redis so that a dead server leaves time to call
@@ -219,20 +290,28 @@ func (c *Controller) syncRedis(ctx context.Context, e store.Event) (store.Event,
 	return e, c.queue.Touch(xctx, e.ID)
 }
 
-func (c *Controller) advance(ctx context.Context, e store.Event) error {
-	serving := e.Serving
+// plan brings Redis up to date and works out how many people to call.
+func (c *Controller) plan(ctx context.Context, e store.Event) (plan, error) {
+	// Numbers already issued are still called when Redis is unavailable.
+	e, redisErr := c.syncRedis(ctx, e)
+	p := plan{event: e, ok: true}
 	if e.State == store.StateOpen {
 		// More supply than this cannot change the result.
 		limit := e.Rate * (int(c.cfg.Window/time.Second) + 1)
 		free, claims, err := c.store.Supply(ctx, e.ID, limit, c.cfg.Window)
 		if err != nil {
-			return err
+			return plan{event: e}, errors.Join(redisErr, err)
 		}
-		p, now := c.pacer(e.ID), time.Now()
-		var used int
-		serving, used = Advance(e.Serving, p.Next(now, free, claims, e.Rate), e.Issued, e.Gaps)
-		p.Called(now, used)
+		_, p.n = Advance(e.Serving, c.pacer(e.ID).Next(time.Now(), free, claims, e.Rate), e.Issued, e.Gaps)
 	}
+	return p, redisErr
+}
+
+// call moves serving forward by the planned number of people.
+func (c *Controller) call(ctx context.Context, p plan) error {
+	e := p.event
+	serving, used := Advance(e.Serving, p.n, e.Issued, e.Gaps)
+	c.pacer(e.ID).Called(time.Now(), used)
 	metrics.Serving.WithLabelValues(e.ID).Set(float64(serving))
 	waiting := e.Issued - serving
 	for _, g := range e.Gaps {

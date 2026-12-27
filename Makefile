@@ -56,3 +56,8 @@ chaos-kafka:
 # Runs the stacks one after the other and leaves both stopped.
 compare-core:
 	CHAOS=1 ./scripts/compare-core.sh
+
+.PHONY: sales
+# Several sales sharing the system limits. Needs `make up`.
+sales:
+	./scripts/sales.sh

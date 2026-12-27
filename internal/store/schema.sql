@@ -54,3 +54,23 @@ CREATE TABLE IF NOT EXISTS claims (
     PRIMARY KEY (event_id, ticket_no)
 );
 CREATE INDEX IF NOT EXISTS claims_recent ON claims (event_id, created_at);
+
+-- With a fixed turn the clock starts when a number is called, not at the claim.
+ALTER TABLE events ADD COLUMN IF NOT EXISTS fixed_turn boolean NOT NULL DEFAULT false;
+
+-- When numbers were called: everything above the previous row, up to to_no.
+CREATE TABLE IF NOT EXISTS calls (
+    event_id text NOT NULL,
+    to_no    bigint NOT NULL,
+    at       timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (event_id, to_no)
+);
+
+-- Limits shared by all events; 0 means no limit. Always exactly one row, which
+-- is also the lock for every change that needs room.
+CREATE TABLE IF NOT EXISTS system_limits (
+    one        boolean PRIMARY KEY DEFAULT true CHECK (one),
+    max_inside int NOT NULL DEFAULT 0 CHECK (max_inside >= 0),
+    max_rate   int NOT NULL DEFAULT 0 CHECK (max_rate >= 0)
+);
+INSERT INTO system_limits DEFAULT VALUES ON CONFLICT DO NOTHING;

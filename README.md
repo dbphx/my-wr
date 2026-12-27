@@ -41,6 +41,25 @@ Khi khách mua xong, hệ thống chính gọi `POST /claims/{claim_id}/release`
 
 Giảm `capacity` xuống dưới số người đang ở trong sẽ bị từ chối; đợi bớt người rồi chạy lại `make apply`.
 
+## Nhiều đợt bán cùng lúc
+
+Khai báo `system` trong [events.yml](events.yml), hoặc gọi `PUT /admin/system` với `{"max_inside": 5000, "max_rate": 20}`. `0` là không giới hạn.
+
+- **`max_inside`**: tổng `capacity` của các sự kiện `session` đang `queueing`, `open` hoặc `paused` không được vượt số này. Vượt thì việc mở bán hoặc tăng sức chứa bị từ chối (`409 system_limit`, kèm `needed`). Sự kiện vừa đóng còn tính đủ chỗ trong 10 giây, sau đó tính theo số người còn bên trong.
+- **`max_rate`**: tổng số được gọi trong bất kỳ giây nào. Mỗi giây controller chia đều cho các sự kiện có người chờ; sự kiện ít người nhường phần dư cho sự kiện khác. `rate` của từng sự kiện vẫn có hiệu lực.
+- **`fixed_turn: true`** cho từng sự kiện: `hold_seconds` tính từ lúc số được gọi, dù khách đã vào hay chưa. `heartbeat` bị từ chối (`409 fixed_turn`). Lỡ lượt thì nhận `claim_expired` và lấy số mới.
+- `make apply` áp dụng cả file cùng lúc hoặc không áp dụng gì, nên có thể chuyển chỗ từ sự kiện này sang sự kiện khác trong một lần.
+
+`make sales` mở ba đợt bán cùng lúc để kiểm tra các giới hạn này, khoảng 3 phút.
+
+Cần biết trước:
+
+- Chỗ được chia cố định. Sự kiện thừa chỗ không tự cho sự kiện khác mượn.
+- `max_rate` giới hạn số người được **gọi**, không phải số người vào. Người được gọi từ trước vẫn có thể vào dồn cùng một giây.
+- `max_inside` không tính sự kiện `inventory`, vì `capacity` của chúng là số vé.
+- Với `fixed_turn`, đồng hồ vẫn chạy khi khách đang chờ chỗ trống sau lúc được gọi.
+- Bản Kafka không hỗ trợ các mục này.
+
 ## Worker (Cloudflare)
 
 `worker/` đứng trước API và giữ một con số cho mỗi sự kiện: cursor, tức số lớn nhất đã được gọi.

@@ -2,6 +2,7 @@ package eventfile
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +37,8 @@ func TestLoadRejectsMistakes(t *testing.T) {
 		"misspelt":      strings.Replace(ok, "capacity", "capcity", 1),
 		"capacity":      strings.Replace(ok, "10", "-1", 1),
 		"mode":          strings.Replace(ok, "session", "other", 1),
+		"does not fit":  "system: {max_inside: 9}\n" + ok,
+		"limit":         "system: {max_rate: -1}\n" + ok,
 		"missing state": strings.Replace(ok, ", state: open", "", 1),
 		"twice":         "events:\n" + strings.Repeat("  - {id: a, mode: session, capacity: 1, rate: 1, hold_seconds: 1, state: open}\n", 2),
 	} {
@@ -79,5 +82,49 @@ func TestApply(t *testing.T) {
 	f, _ := load(t, strings.Replace(text, "session", "inventory", 1))
 	if err := f.Apply(ctx, s); err == nil {
 		t.Fatal("mode change accepted")
+	}
+}
+
+// Room moves between sales in one go, whatever their order in the file.
+func TestApplyMovesRoomBetweenSales(t *testing.T) {
+	ctx := context.Background()
+	s, err := store.Open(ctx, testenv.Database(t, "wr_eventfile_room"), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a, b := testenv.EventID(), testenv.EventID()
+	apply := func(limit, capA, capB int) error {
+		f, err := load(t, fmt.Sprintf(`
+system: {max_inside: %d, max_rate: 20}
+events:
+  - {id: %s, mode: session, capacity: %d, rate: 5, hold_seconds: 60, state: open, fixed_turn: true}
+  - {id: %s, mode: session, capacity: %d, rate: 5, hold_seconds: 60, state: open}`, limit, a, capA, b, capB))
+		if err != nil {
+			return err
+		}
+		return f.Apply(ctx, s)
+	}
+	defer s.SetLimits(ctx, store.Limits{})
+	for _, c := range [][3]int{{100, 70, 30}, {100, 30, 70}, {100, 70, 30}, {200, 150, 50}, {60, 20, 40}} {
+		if err := apply(c[0], c[1], c[2]); err != nil {
+			t.Fatalf("%v: %v", c, err)
+		}
+		l, err := s.Limits(ctx)
+		if err != nil || l != (store.Limits{MaxInside: c[0], MaxRate: 20}) {
+			t.Fatalf("%+v %v", l, err)
+		}
+	}
+	if e, _ := s.GetEvent(ctx, a); !e.FixedTurn || e.Capacity != 20 {
+		t.Fatalf("%+v", e)
+	}
+	if err := apply(50, 30, 30); err == nil {
+		t.Fatal("a file that does not fit was accepted")
+	}
+	if e, _ := s.GetEvent(ctx, a); e.Capacity != 20 {
+		t.Fatalf("a rejected file changed the capacity to %d", e.Capacity)
 	}
 }
