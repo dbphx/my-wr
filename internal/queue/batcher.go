@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -32,9 +33,24 @@ type batcher struct {
 	slots chan struct{} // limits batches in flight
 }
 
+// Batcher groups joins of one event so many people cost one round trip.
+type Batcher struct {
+	// run gets user1, replace1, user2, replace2, ... and returns one number per
+	// user, 0 when none is left.
+	run func(ctx context.Context, event string, args []any) ([]int64, error)
+
+	mu       sync.Mutex
+	closed   bool
+	batchers map[string]*batcher
+}
+
+func NewBatcher(run func(ctx context.Context, event string, args []any) ([]int64, error)) *Batcher {
+	return &Batcher{run: run, batchers: map[string]*batcher{}}
+}
+
 // Join returns the user's number, issuing one if needed. When the user's
 // current number equals replace, it is swapped for a new one.
-func (q *Queue) Join(ctx context.Context, event, user string, replace int64) (int64, error) {
+func (q *Batcher) Join(ctx context.Context, event, user string, replace int64) (int64, error) {
 	r := request{user: user, replace: replace, reply: make(chan result, 1)}
 	if err := q.enqueue(event, r); err != nil {
 		return 0, err
@@ -47,7 +63,7 @@ func (q *Queue) Join(ctx context.Context, event, user string, replace int64) (in
 	}
 }
 
-func (q *Queue) enqueue(event string, r request) error {
+func (q *Batcher) enqueue(event string, r request) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
@@ -68,7 +84,7 @@ func (q *Queue) enqueue(event string, r request) error {
 }
 
 // Close rejects new requests and lets queued ones finish.
-func (q *Queue) Close() {
+func (q *Batcher) Close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
@@ -80,7 +96,7 @@ func (q *Queue) Close() {
 	}
 }
 
-func (q *Queue) loop(b *batcher) {
+func (q *Batcher) loop(b *batcher) {
 	idle := time.NewTimer(batcherIdle)
 	defer idle.Stop()
 	for {
@@ -108,7 +124,7 @@ func (q *Queue) loop(b *batcher) {
 }
 
 // retire drops an idle batcher unless a request slipped in.
-func (q *Queue) retire(b *batcher) bool {
+func (q *Batcher) retire(b *batcher) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed || len(b.in) > 0 {
@@ -136,7 +152,7 @@ func collect(in <-chan request, first request) []request {
 	return batch
 }
 
-func (q *Queue) flush(event string, batch []request) {
+func (q *Batcher) flush(event string, batch []request) {
 	args := make([]any, 0, 2*len(batch))
 	for _, r := range batch {
 		args = append(args, r.user, r.replace)

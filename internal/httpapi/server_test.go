@@ -29,6 +29,7 @@ type env struct {
 	h     *Server
 	ctl   *controller.Controller
 	store *store.Store
+	queue *queue.Queue
 	key   ed25519.PrivateKey
 	ev    string
 }
@@ -48,7 +49,7 @@ func setup(t *testing.T, mode string, capacity int) *env {
 	t.Cleanup(func() { q.Close(); r.Close() })
 	_, sign, _ := ed25519.GenerateKey(nil)
 	pub, user, _ := ed25519.GenerateKey(nil)
-	e := &env{t: t, store: s, key: user, ev: testenv.EventID(),
+	e := &env{t: t, store: s, queue: q, key: user, ev: testenv.EventID(),
 		h:   New(s, q, token.New(sign, pub), Config{PartnerKey: "partner", AdminKey: "admin", MaxClaims: 8}),
 		ctl: controller.New(s, q, controller.Config{Block: 1000, Window: 10 * time.Second})}
 	e.want(201, "POST", "/admin/events", "", "admin", map[string]any{
@@ -272,7 +273,7 @@ func TestLargestEventCanBeCreated(t *testing.T) {
 func TestStatusReadsCursorFromRedis(t *testing.T) {
 	e := setup(t, "inventory", 1)
 	serving := func() any { return e.want(200, "GET", "/events/"+e.ev+"/status", "", "", nil)["serving"] }
-	if err := e.h.queue.PublishCursor(ctx, e.ev, 9); err != nil {
+	if err := e.queue.PublishCursor(ctx, e.ev, 9); err != nil {
 		t.Fatal(err)
 	}
 	if got := serving(); got != 9.0 { // the Postgres snapshot still says 0

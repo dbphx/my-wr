@@ -26,6 +26,8 @@ type Config struct {
 	AdminKey      string
 	Block         int
 	ClaimWindow   time.Duration
+	KafkaBrokers  []string // only for the Kafka variant
+	KafkaReplicas int
 }
 
 type reader struct{ errs []error }
@@ -61,13 +63,12 @@ func (r *reader) key(key string, size int) []byte {
 	return b
 }
 
-// Load reads what the controller needs, plus keys when api is true.
-func Load(api bool) (Config, error) {
+// Load reads the settings one command needs.
+func Load(cmd string) (Config, error) {
 	var r reader
 	c := Config{
-		Addr:        r.str("WR_ADDR", ":8080"),
-		DatabaseURL: r.str("WR_DATABASE_URL", ""),
-		DBConns:     r.num("WR_DB_CONNS", 20, 4),
+		Addr:    r.str("WR_ADDR", ":8080"),
+		DBConns: r.num("WR_DB_CONNS", 20, 4),
 		Redis: &redis.UniversalOptions{
 			Addrs:            strings.Split(r.str("WR_REDIS_ADDRS", ""), ","),
 			MasterName:       os.Getenv("WR_REDIS_MASTER"), // set for Sentinel
@@ -84,7 +85,13 @@ func Load(api bool) (Config, error) {
 		Block:        r.num("WR_NUMBER_BLOCK", 3_000_000, 1000),
 		ClaimWindow:  time.Duration(r.num("WR_CLAIM_WINDOW_SECONDS", 10, 1)) * time.Second,
 	}
-	if api {
+	if cmd == "kafka" {
+		c.KafkaBrokers = strings.Split(r.str("WR_KAFKA_BROKERS", ""), ",")
+		c.KafkaReplicas = r.num("WR_KAFKA_REPLICAS", 3, 1)
+	} else {
+		c.DatabaseURL = r.str("WR_DATABASE_URL", "")
+	}
+	if cmd == "api" || cmd == "kafka" {
 		if seed := r.key("WR_SIGNING_SEED", ed25519.SeedSize); seed != nil {
 			c.SigningKey = ed25519.NewKeyFromSeed(seed)
 		}
