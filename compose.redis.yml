@@ -1,0 +1,52 @@
+# The Redis-only variant, for comparison with compose.yml. Same API and nginx.
+# Redis holds the only copy, so it runs on three servers: any one may die and the
+# remaining master still has a replica to confirm its writes.
+name: my-wr-redis
+x-redis: &redis
+  image: redis:7.4-alpine
+  # A write is on disk before it is answered, and a full memory refuses writes
+  # instead of dropping data. A replica that returns starts copying at once.
+  command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--maxmemory-policy", "noeviction", "--repl-diskless-sync-delay", "0"]
+x-replica: &replica
+  <<: *redis
+  command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--maxmemory-policy", "noeviction", "--repl-diskless-sync-delay", "0", "--replicaof", "10.213.9.11", "6379"]
+x-sentinel: &sentinel
+  image: redis:7.4-alpine
+  command: ["sh", "/sentinel.sh"]
+  environment: { WR_MASTER_IP: 10.213.9.11 }
+  volumes: ["./deploy/sentinel.sh:/sentinel.sh:ro"]
+  depends_on: [redis-1, redis-2, redis-3]
+x-api: &api
+  build: .
+  image: my-wr:dev
+  command: ["redis"]
+  restart: unless-stopped
+  environment:
+    WR_REDIS_ADDRS: 10.213.9.21:26379,10.213.9.22:26379,10.213.9.23:26379
+    WR_REDIS_MASTER: wr
+    WR_SIGNING_SEED: ${WR_SIGNING_SEED:?run scripts/dev-env.sh first}
+    WR_USER_PUBLIC_KEY: ${WR_USER_PUBLIC_KEY:?}
+    WR_PARTNER_KEY: ${WR_PARTNER_KEY:?}
+    WR_ADMIN_KEY: ${WR_ADMIN_KEY:?}
+  healthcheck: { test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"], interval: 2s, retries: 20 }
+  depends_on: { sentinel-1: { condition: service_started } }
+services:
+  redis-1: { <<: *redis, networks: { wr: { ipv4_address: 10.213.9.11 } } }
+  redis-2: { <<: *replica, networks: { wr: { ipv4_address: 10.213.9.12 } } }
+  redis-3: { <<: *replica, networks: { wr: { ipv4_address: 10.213.9.13 } } }
+  sentinel-1: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.9.21 } } }
+  sentinel-2: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.9.22 } } }
+  sentinel-3: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.9.23 } } }
+  # nginx resolves these once, so a restart must not give their address to another container.
+  api-1: { <<: *api, networks: { wr: { ipv4_address: 10.213.9.31 } } }
+  api-2: { <<: *api, networks: { wr: { ipv4_address: 10.213.9.32 } } }
+  nginx:
+    image: nginx:1.27-alpine
+    volumes: ["./deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["127.0.0.1:18091:80"]
+    depends_on: { api-1: { condition: service_healthy }, api-2: { condition: service_healthy } }
+    networks: [wr]
+networks:
+  wr:
+    name: my-wr-redis
+    ipam: { config: [{ subnet: 10.213.9.0/24, ip_range: 10.213.9.128/25 }] }
