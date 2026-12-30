@@ -15,8 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/dbphx/my-wr/internal/controller"
 	"github.com/dbphx/my-wr/internal/metrics"
 	"github.com/dbphx/my-wr/internal/queue"
 	"github.com/dbphx/my-wr/internal/store"
@@ -37,6 +39,8 @@ var (
 	spentScript string
 	//go:embed supply.lua
 	supplyScript string
+	//go:embed serve.lua
+	serveScript string
 )
 
 const (
@@ -54,11 +58,15 @@ type Room struct {
 	*queue.Batcher
 	redis redis.UniversalClient
 	cfg   Config
+	id    string
+
+	leading bool // used by Run only
+	pacers  map[string]*controller.Pacer
 }
 
 // New returns a Room. rdb must have retries disabled and must not be a cluster.
 func New(rdb redis.UniversalClient, cfg Config) *Room {
-	r := &Room{redis: rdb, cfg: cfg}
+	r := &Room{redis: rdb, cfg: cfg, id: uuid.NewString(), pacers: map[string]*controller.Pacer{}}
 	r.Batcher = queue.NewBatcher(r.issue)
 	return r
 }

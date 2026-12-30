@@ -47,6 +47,7 @@ func setup(t *testing.T, capacity int, change ...func(*store.NewEvent)) *env {
 	if err := e.a.CreateEvent(ctx, n); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { e.a.UpdateEvent(ctx, e.ev, store.Patch{State: ptr(store.StateClosed)}) }) // Tick visits every open event
 	e.patch(store.Patch{State: ptr(store.StateOpen)})
 	return e
 }

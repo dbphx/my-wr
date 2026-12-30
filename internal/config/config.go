@@ -85,13 +85,22 @@ func Load(cmd string) (Config, error) {
 		Block:        r.num("WR_NUMBER_BLOCK", 3_000_000, 1000),
 		ClaimWindow:  time.Duration(r.num("WR_CLAIM_WINDOW_SECONDS", 10, 1)) * time.Second,
 	}
-	if cmd == "kafka" {
+	switch cmd {
+	case "redis":
+		if c.WaitReplicas < 1 {
+			r.errs = append(r.errs, errors.New("WR_REDIS_WAIT_REPLICAS must be at least 1: Redis holds the only copy"))
+		}
+		if c.Redis.IsClusterMode || len(c.Redis.Addrs) > 1 && c.Redis.MasterName == "" {
+			r.errs = append(r.errs, errors.New("WR_REDIS_CLUSTER is not supported here; use one server or WR_REDIS_MASTER with Sentinel"))
+		}
+		c.Redis.PoolSize = 256 // every change holds a connection while the replicas catch up
+	case "kafka":
 		c.KafkaBrokers = strings.Split(r.str("WR_KAFKA_BROKERS", ""), ",")
 		c.KafkaReplicas = r.num("WR_KAFKA_REPLICAS", 3, 1)
-	} else {
+	default:
 		c.DatabaseURL = r.str("WR_DATABASE_URL", "")
 	}
-	if cmd == "api" || cmd == "kafka" {
+	if cmd == "api" || cmd == "kafka" || cmd == "redis" {
 		if seed := r.key("WR_SIGNING_SEED", ed25519.SeedSize); seed != nil {
 			c.SigningKey = ed25519.NewKeyFromSeed(seed)
 		}

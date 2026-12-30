@@ -25,6 +25,7 @@ import (
 	"github.com/dbphx/my-wr/internal/kafkaroom"
 	"github.com/dbphx/my-wr/internal/metrics"
 	"github.com/dbphx/my-wr/internal/queue"
+	"github.com/dbphx/my-wr/internal/redisroom"
 	"github.com/dbphx/my-wr/internal/store"
 	"github.com/dbphx/my-wr/internal/token"
 )
@@ -34,7 +35,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: waitingroom api|controller|kafka|migrate|apply|keygen|pubkey")
+		fmt.Fprintln(os.Stderr, "usage: waitingroom api|controller|kafka|redis|migrate|apply|keygen|pubkey")
 		os.Exit(2)
 	}
 	if err := run(ctx, os.Args[1]); err != nil {
@@ -59,7 +60,7 @@ func run(ctx context.Context, cmd string) error {
 		}
 		fmt.Println(base64.StdEncoding.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)))
 		return nil
-	case "api", "controller", "kafka", "migrate", "apply":
+	case "api", "controller", "kafka", "redis", "migrate", "apply":
 	default:
 		return fmt.Errorf("unknown command %q", cmd)
 	}
@@ -70,6 +71,9 @@ func run(ctx context.Context, cmd string) error {
 	}
 	if cmd == "kafka" {
 		return runKafka(ctx, cfg)
+	}
+	if cmd == "redis" {
+		return runRedis(ctx, cfg)
 	}
 	st, err := store.Open(ctx, cfg.DatabaseURL, int32(cfg.DBConns))
 	if err != nil {
@@ -116,8 +120,29 @@ func runKafka(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	defer room.Close()
+	return serveRoom(ctx, cfg, room, 2000)
+}
+
+// runRedis is the same API on Redis alone. It also exists to be compared.
+func runRedis(ctx context.Context, cfg config.Config) error {
+	client := redis.NewUniversalClient(cfg.Redis)
+	defer client.Close()
+	room := redisroom.New(client, redisroom.Config{Replicas: cfg.WaitReplicas, Window: cfg.ClaimWindow})
+	defer room.Close()
+	// Leave connections for joins, the snapshot and the main system's calls.
+	return serveRoom(ctx, cfg, room, cfg.Redis.PoolSize*3/4)
+}
+
+// room is a core that holds everything and calls numbers itself.
+type room interface {
+	httpapi.Store
+	httpapi.Queue
+	Run(ctx context.Context)
+}
+
+func serveRoom(ctx context.Context, cfg config.Config, room room, maxClaims int) error {
 	h := httpapi.New(room, room, token.New(cfg.SigningKey, cfg.UserPublicKey), httpapi.Config{
-		PartnerKey: cfg.PartnerKey, AdminKey: cfg.AdminKey, MaxClaims: 2000})
+		PartnerKey: cfg.PartnerKey, AdminKey: cfg.AdminKey, MaxClaims: maxClaims})
 	return serve(ctx, cfg.Addr, h, func(ctx context.Context) {
 		var wg sync.WaitGroup
 		wg.Go(func() { h.Run(ctx) })
