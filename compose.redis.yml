@@ -4,17 +4,14 @@
 name: my-wr-redis
 x-redis: &redis
   image: redis:7.4-alpine
-  # A write is on disk before it is answered, and a full memory refuses writes
-  # instead of dropping data. A replica that returns starts copying at once.
-  command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--maxmemory-policy", "noeviction", "--repl-diskless-sync-delay", "0"]
+  command: ["sh", "/redis-core.sh"]
 x-replica: &replica
   <<: *redis
-  command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--maxmemory-policy", "noeviction", "--repl-diskless-sync-delay", "0", "--replicaof", "10.213.9.11", "6379"]
+  environment: { WR_REPLICA_OF: 10.213.9.11 } # only for the very first start
 x-sentinel: &sentinel
   image: redis:7.4-alpine
   command: ["sh", "/sentinel.sh"]
-  environment: { WR_MASTER_IP: 10.213.9.11 }
-  volumes: ["./deploy/sentinel.sh:/sentinel.sh:ro"]
+  environment: { WR_MASTER_IP: 10.213.9.11, WR_KEEP_ROLES: "1" }
   depends_on: [redis-1, redis-2, redis-3]
 x-api: &api
   build: .
@@ -31,12 +28,12 @@ x-api: &api
   healthcheck: { test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"], interval: 2s, retries: 20 }
   depends_on: { sentinel-1: { condition: service_started } }
 services:
-  redis-1: { <<: *redis, networks: { wr: { ipv4_address: 10.213.9.11 } } }
-  redis-2: { <<: *replica, networks: { wr: { ipv4_address: 10.213.9.12 } } }
-  redis-3: { <<: *replica, networks: { wr: { ipv4_address: 10.213.9.13 } } }
-  sentinel-1: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.9.21 } } }
-  sentinel-2: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.9.22 } } }
-  sentinel-3: { <<: *sentinel, networks: { wr: { ipv4_address: 10.213.9.23 } } }
+  redis-1: { <<: *redis, volumes: ["./deploy/redis-core.sh:/redis-core.sh:ro", "redis-1:/data"], networks: { wr: { ipv4_address: 10.213.9.11 } } }
+  redis-2: { <<: *replica, volumes: ["./deploy/redis-core.sh:/redis-core.sh:ro", "redis-2:/data"], networks: { wr: { ipv4_address: 10.213.9.12 } } }
+  redis-3: { <<: *replica, volumes: ["./deploy/redis-core.sh:/redis-core.sh:ro", "redis-3:/data"], networks: { wr: { ipv4_address: 10.213.9.13 } } }
+  sentinel-1: { <<: *sentinel, volumes: ["./deploy/sentinel.sh:/sentinel.sh:ro", "sentinel-1:/data"], networks: { wr: { ipv4_address: 10.213.9.21 } } }
+  sentinel-2: { <<: *sentinel, volumes: ["./deploy/sentinel.sh:/sentinel.sh:ro", "sentinel-2:/data"], networks: { wr: { ipv4_address: 10.213.9.22 } } }
+  sentinel-3: { <<: *sentinel, volumes: ["./deploy/sentinel.sh:/sentinel.sh:ro", "sentinel-3:/data"], networks: { wr: { ipv4_address: 10.213.9.23 } } }
   # nginx resolves these once, so a restart must not give their address to another container.
   api-1: { <<: *api, networks: { wr: { ipv4_address: 10.213.9.31 } } }
   api-2: { <<: *api, networks: { wr: { ipv4_address: 10.213.9.32 } } }
@@ -46,6 +43,8 @@ services:
     ports: ["127.0.0.1:18091:80"]
     depends_on: { api-1: { condition: service_healthy }, api-2: { condition: service_healthy } }
     networks: [wr]
+# Data and roles outlive `make down-redis`; `down -v` forgets both together.
+volumes: { redis-1: {}, redis-2: {}, redis-3: {}, sentinel-1: {}, sentinel-2: {}, sentinel-3: {} }
 networks:
   wr:
     name: my-wr-redis

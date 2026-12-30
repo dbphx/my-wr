@@ -55,7 +55,7 @@ down-kafka:
 chaos-kafka:
 	./scripts/chaos-kafka.sh
 
-.PHONY: up-redis down-redis chaos-redis worker-redis
+.PHONY: up-redis down-redis chaos-redis restart-redis worker-redis
 up-redis:
 	./scripts/dev-env.sh
 	docker compose -f compose.redis.yml up -d --build --wait nginx sentinel-1 sentinel-2 sentinel-3
@@ -63,6 +63,9 @@ down-redis:
 	docker compose -f compose.redis.yml down
 chaos-redis:
 	./scripts/chaos-redis.sh
+# Needs a fresh stack: checks that restarting everything keeps the elected master.
+restart-redis:
+	./scripts/restart-redis.sh
 # The same Worker in front of the Redis-only stack.
 worker-redis:
 	ORIGIN=http://127.0.0.1:18091 ./scripts/worker.sh

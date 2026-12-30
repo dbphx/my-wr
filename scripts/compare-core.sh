@@ -1,6 +1,6 @@
 #!/bin/bash
-# Same load on Redis + Postgres and on Kafka + Redis. Only one stack runs at a
-# time; each is measured twice, in mirrored order. With CHAOS=1 also breaks both.
+# Same load on Redis + Postgres, Kafka + Redis and Redis alone. Only one stack runs
+# at a time; each is measured twice, in mirrored order. With CHAOS=1 also breaks all.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ./scripts/dev-env.sh
@@ -21,4 +21,5 @@ run() { # name, compose file, network, chaos script
 }
 pg() { run "redis+postgres" compose.yml my-wr ./scripts/chaos.sh; }
 kafka() { run "kafka+redis" compose.kafka.yml my-wr-kafka ./scripts/chaos-kafka.sh; }
-pg; kafka; kafka; pg
+redis() { run "redis only" compose.redis.yml my-wr-redis ./scripts/chaos-redis.sh; }
+pg; kafka; redis; redis; kafka; pg

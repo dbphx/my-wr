@@ -258,3 +258,36 @@ func TestSupply(t *testing.T) {
 		t.Fatalf("got %d claims", claims)
 	}
 }
+
+// Slots left behind come back exactly once, whichever way they are taken.
+func TestAbandonedSlotsAreCountedOnce(t *testing.T) {
+	t.Parallel()
+	e := setup(t, 3, func(n *store.NewEvent) { n.HoldSeconds = 1 })
+	e.call(9)
+	balanced := func(when string, capacity, held int) {
+		t.Helper()
+		n, err := e.redis.ZCard(e.ctx, key(e.ev, "held")).Result()
+		want(t, err, nil)
+		if int(n) != held || e.free()+held != capacity {
+			t.Fatalf("%s: %d free, %d held, want %d held of %d", when, e.free(), n, held, capacity)
+		}
+	}
+	a := e.claim("a", 1)
+	e.claim("b", 2)
+	c := e.claim("c", 3)
+	time.Sleep(time.Until(c.ExpiresAt.Add(200 * time.Millisecond)))
+	if again := e.claim("c", 4); again.ID == c.ID { // expired, with a new number, before anyone took it
+		t.Fatal("an expired claim was returned")
+	}
+	balanced("claiming again", 3, 3)
+	time.Sleep(time.Until(c.ExpiresAt.Add(5*time.Second + 300*time.Millisecond)))
+	if free, _, err := e.a.supply(e.ctx, e.ev); err != nil || free != 2 {
+		t.Fatalf("%d reusable, %v", free, err)
+	}
+	e.patch(store.Patch{Capacity: ptr(2)}) // takes the slot of a, the oldest
+	balanced("shrinking", 2, 2)
+	_, err := e.a.Confirm(e.ctx, a.ID)
+	want(t, err, store.ErrExpired)
+	e.claim("d", 5) // takes the slot of b
+	balanced("reclaiming", 2, 2)
+}

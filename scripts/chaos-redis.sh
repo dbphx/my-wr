@@ -26,7 +26,7 @@ echo "t+26s bring everything back"; restore
 result=0; wait $load || result=$?
 ip=$(master); node=redis-${ip##*.1}
 echo "slots in redis ($node is master now):"
-dc exec -T "$node" redis-cli --raw eval "
+slots=$(dc exec -T "$node" redis-cli --raw eval "
   local out = {}
   for _, id in ipairs(redis.call('SMEMBERS', 'wr:r:events')) do
     local p = 'wr:{' .. id .. '}:r:'
@@ -38,5 +38,10 @@ dc exec -T "$node" redis-cli --raw eval "
     out[#out + 1] = id .. ': capacity ' .. e[1] .. ' = free ' .. e[2] .. ' + held ' .. held .. ' + confirmed ' .. confirmed ..
       (tonumber(e[1]) == tonumber(e[2]) + held + confirmed and ' (ok)' or ' (WRONG)')
   end
-  return out" 0 | tee /dev/stderr | grep -q WRONG && result=1
+  return out" 0) || result=1
+echo "$slots"
+# No answer is a failure too, and so is a sale missing from Redis.
+case $slots in *WRONG* | '') result=1 ;; esac
+newest=$(grep '^load-' <<<"$slots" | sort | tail -1)
+[[ $newest == *"confirmed ${CAPACITY:-1500} (ok)" ]] || { echo "FAIL: expected ${CAPACITY:-1500} confirmed in the newest event"; result=1; }
 exit $result
