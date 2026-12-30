@@ -20,6 +20,13 @@ services:
     image: redis:7.4-alpine
     ports: ["127.0.0.1:56381:6379"]
     healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 1s, retries: 30 }
+  # A replica of c, for the package that confirms nothing before a replica has it.
+  redis-d:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--replicaof", "redis-c", "6379"]
+    ports: ["127.0.0.1:56382:6379"]
+    depends_on: { redis-c: { condition: service_healthy } }
+    healthcheck: { test: ["CMD-SHELL", "redis-cli info replication | grep -q master_link_status:up"], interval: 1s, retries: 30 }
   kafka:
     image: apache/kafka:4.4.0
     ports: ["127.0.0.1:59092:59092"]

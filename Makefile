@@ -2,6 +2,7 @@ export TEST_DATABASE_URL ?= postgres://postgres:test@127.0.0.1:55432/wr?sslmode=
 export TEST_REDIS_A ?= 127.0.0.1:56379
 export TEST_REDIS_B ?= 127.0.0.1:56380
 export TEST_REDIS_C ?= 127.0.0.1:56381
+export TEST_REDIS_D ?= 127.0.0.1:56382
 export TEST_KAFKA ?= 127.0.0.1:59092
 
 .PHONY: test test-up test-down vet

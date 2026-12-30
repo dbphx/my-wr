@@ -1,0 +1,27 @@
+-- ARGV: 'create', mode, capacity, rate, hold, id
+--    or 'patch', state, states it may come from, capacity, rate, hold; '' keeps a value.
+if ARGV[1] == 'create' then
+  if state then
+    return redis.error_reply('EXISTS')
+  end
+  redis.call('SADD', KEYS[2], ARGV[6])
+  redis.call('HSET', k.event, 'mode', ARGV[2], 'state', 'scheduled', 'capacity', ARGV[3], 'free', ARGV[3],
+    'rate', ARGV[4], 'hold', ARGV[5], 'serving', 0, 'seq', 0)
+  return 1
+end
+if ARGV[2] ~= '' then
+  if not string.find(ARGV[3], ',' .. state .. ',', 1, true) then
+    return redis.error_reply('BAD_TRANSITION')
+  end
+  if ARGV[2] == 'closed' and state ~= 'closed' then
+    redis.call('HSET', k.event, 'closed_at', now)
+  end
+  redis.call('HSET', k.event, 'state', ARGV[2])
+end
+if ARGV[5] ~= '' then
+  redis.call('HSET', k.event, 'rate', ARGV[5])
+end
+if ARGV[6] ~= '' then
+  redis.call('HSET', k.event, 'hold', ARGV[6])
+end
+return 1
