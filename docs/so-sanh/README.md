@@ -3,7 +3,7 @@
 Có hai lựa chọn độc lập với nhau:
 
 1. **Lớp phía trước:** Nginx, Cloudflare CDN hay Cloudflare Worker.
-2. **Lõi phát số và giữ chỗ:** Redis + Postgres hay Kafka + Redis.
+2. **Lõi phát số và giữ chỗ:** Redis + Postgres, Kafka + Redis, hay chỉ Redis.
 
 ## Kết luận
 
@@ -13,10 +13,11 @@ Có hai lựa chọn độc lập với nhau:
 | Bán thường ngày, công khai | CDN + Cache Rule | Redis + Postgres |
 | Mở bán lớn, đông và khó đoán | Worker | Redis + Postgres |
 | Đã vận hành sẵn Kafka và nhiều hệ thống cần đọc từng lượt | tùy lượng khách | cân nhắc Kafka + Redis |
+| Muốn ít thành phần nhất, chấp nhận Redis là nơi giữ dữ liệu duy nhất | tùy lượng khách | cân nhắc chỉ Redis |
 
 Mọi cách đều **không trùng số và không bán lố** trong tất cả các lượt đo, kể cả khi gây sự cố. Lớp phía trước chỉ giúp chịu tải; API luôn kiểm tra lại vé và số.
 
-> Mọi số dưới đây đo ngày 2026-12-27 trên **một máy M1 Pro**, chạy chung với công cụ tạo tải và nhiều container khác. Cloudflare là **giả lập**, chưa deploy thật. Chỉ nên so tương đối giữa các cột. Mỗi ô có hai số là hai lượt đo.
+> Lớp phía trước đo ngày 2026-12-27, lõi đo ngày 2026-12-30, đều trên **một máy M1 Pro**, chạy chung với công cụ tạo tải và nhiều container khác. Cloudflare là **giả lập**, chưa deploy thật. Chỉ nên so tương đối giữa các cột. Mỗi ô có hai số là hai lượt đo.
 
 ## 1. Lớp phía trước
 
@@ -107,48 +108,65 @@ Cách chạy Worker: xem [README chính](../../README.md#worker-cloudflare).
 
 ## 2. Lõi phát số và giữ chỗ
 
-| | Redis + Postgres | Kafka + Redis |
-|---|---|---|
-| Số thứ tự | Redis đếm trong dải đã giữ trước ở Postgres | offset trong topic 1 partition của sự kiện |
-| Giữ suất | mỗi suất một dòng Postgres, có khóa | log lệnh trong Kafka, mọi API áp dụng theo cùng thứ tự |
-| Bản gốc của dữ liệu | Postgres, xem được bằng SQL | Kafka, 3 bản sao |
+| | Redis + Postgres | Kafka + Redis | Chỉ Redis |
+|---|---|---|---|
+| Số thứ tự | Redis đếm trong dải đã giữ trước ở Postgres | offset trong topic 1 partition của sự kiện | Redis đếm |
+| Giữ suất | mỗi suất một dòng Postgres, có khóa | log lệnh trong Kafka, mọi API áp dụng theo cùng thứ tự | script Lua chạy trọn trong Redis |
+| Bản gốc của dữ liệu | Postgres, xem được bằng SQL | Kafka, 3 bản sao | Redis, 3 máy, không có SQL |
+| Báo thành công khi | Postgres đã ghi đĩa | 2 trên 3 broker đã nhận | master đã ghi đĩa và 1 bản sao đã nhận |
 
 ### Số đo
 
 100.000 người, 10.000 suất, 500 kết nối, 2 API, đi qua Nginx.
 
-| | Redis + Postgres | Kafka + Redis |
-|---|---|---|
-| Số trùng / suất cấp lố | 0 / 0 | 0 / 0 |
-| Lấy số mỗi giây | **25.400 và 24.800** | 16.000 và 16.100 |
-| Độ trễ lấy số, p50 | **17 và 17 ms** | 29 và 28 ms |
-| Độ trễ lấy số, p99 | **57 và 67 ms** | 85 và 72 ms |
-| Nhận và xác nhận suất mỗi giây | 1.220 và 1.180 | **1.260 và 1.700** |
-| Độ trễ nhận suất, p99 | 1,4 và 1,4 giây | **0,6 và 0,5 giây** |
-| Bộ nhớ cả cụm | **605 và 635 MiB** | 1.674 và 1.786 MiB |
+| | Redis + Postgres | Kafka + Redis | Chỉ Redis |
+|---|---|---|---|
+| Số trùng / suất cấp lố | 0 / 0 | 0 / 0 | 0 / 0 |
+| Lấy số mỗi giây | **30.000 và 30.900** | 18.500 và 19.200 | 16.800 và 17.100 |
+| Độ trễ lấy số, p50 | **15 và 14 ms** | 24 và 23 ms | 29 và 28 ms |
+| Độ trễ lấy số, p99 | **48 và 48 ms** | 69 và 63 ms | 49 và 48 ms |
+| Nhận và xác nhận suất mỗi giây | 1.380 và 1.400 | 1.330 và 1.370 | 1.490 và 1.210 |
+| Độ trễ nhận suất, p99 | 1,2 và 1,1 giây | **0,6 và 0,6 giây** | 1,6 và 1,9 giây |
+| Bộ nhớ cả cụm | 518 và 531 MiB | 1.749 và 1.768 MiB | **294 và 335 MiB** |
+
+Tốc độ nhận suất của ba lõi gần như nhau; chênh lệch nằm trong mức dao động giữa hai lượt đo.
 
 ### Khi có sự cố
 
-8.000 người vào trong 35 giây, 1.500 suất, mỗi lõi hai lượt. Cả bốn lượt: 0 số trùng, bán đúng 1.500.
+8.000 người vào trong 35 giây, 1.500 suất, mỗi lõi hai lượt. Cả sáu lượt: 0 số trùng, bán đúng 1.500.
 
-| | Redis + Postgres | Kafka + Redis |
-|---|---|---|
-| Đã tắt giữa lúc bán | Redis master, controller đang gọi số, 1 API | Redis master, API đang gọi số, broker dẫn đầu log lệnh |
-| Phục hồi | cấp dải số mới, bỏ trống phần cũ | đọc lại khoảng 1.650 lượt lấy số trong 17 và 20 ms |
-| Chưa thử tắt | Postgres (mô hình chỉ có 1 máy) | 2 broker cùng lúc |
+| | Redis + Postgres | Kafka + Redis | Chỉ Redis |
+|---|---|---|---|
+| Đã tắt giữa lúc bán | Redis master, controller đang gọi số, 1 API | Redis master, API đang gọi số, broker dẫn đầu log lệnh | Redis master, API đang gọi số |
+| Phục hồi | cấp dải số mới, bỏ trống phần cũ | đọc lại khoảng 1.500–1.700 lượt lấy số trong 12 và 15 ms | bản sao lên thay, số đếm chạy tiếp |
+| Độ trễ nhận suất, p99 | 0,3 và 0,3 giây | **0,01 và 0,03 giây** | 2,5 và 2,5 giây |
+| Chưa thử tắt | Postgres (mô hình chỉ có 1 máy) | 2 broker cùng lúc | 2 Redis cùng lúc |
 
-### Vì sao chọn Redis + Postgres
+Với bản chỉ dùng Redis, master chết thì cả lấy số lẫn nhận suất đều dừng cho tới khi bản sao lên thay. Hai lõi kia vẫn nhận suất trong lúc đó.
 
-Lấy số nhanh hơn khoảng 1,6 lần, đúng lúc đợt mở bán dồn tải nhất; tốn khoảng một phần ba bộ nhớ; và ít thành phần phải vận hành hơn.
+### Vì sao vẫn chọn Redis + Postgres
 
-Bản Kafka là để so sánh, chưa đủ cho vận hành thật:
+- **Lấy số nhanh hơn** khoảng 1,6 lần so với Kafka và 1,8 lần so với chỉ Redis, đúng lúc đợt mở bán dồn tải nhất. Bản chỉ dùng Redis chậm vì mỗi lượt phải chờ ghi đĩa và chờ bản sao; bỏ hai bước đó thì mất Redis là mất vé đã bán.
+- **Dữ liệu bán hàng nằm trong SQL**, dễ tra cứu và sao lưu.
+- **Redis chết không làm dừng việc nhận suất.**
+
+Bỏ Postgres được lợi rõ nhất ở bộ nhớ (ít hơn khoảng 40%) và bớt một loại phần mềm phải vận hành, nhưng không nhanh hơn.
+
+Bản chỉ dùng Redis là để so sánh, và có các giới hạn:
+
+- Hai máy Redis chết cùng lúc có thể mất suất vừa bán. Mất cả ba máy cùng dữ liệu thì mất hết.
+- Mạng bị chia cắt có thể sinh ra hai master cùng nhận ghi. Chưa thử.
+- Vai trò master phải được lưu trên đĩa. Khi thử với vai trò cố định, khởi động lại cả cụm sau khi đổi master làm mất 50 trên 50 suất vừa bán. Đã sửa; `make restart-redis` kiểm tra lại việc này.
+- Dữ liệu của sự kiện cũ không tự xóa. Redis đầy (`maxmemory`, mặc định 1 GB) thì từ chối mọi lượt ghi.
+
+Bản Kafka cũng để so sánh, chưa đủ cho vận hành thật:
 
 - API đọc lại toàn bộ log lệnh khi khởi động, chưa có bản chụp trạng thái.
 - Mọi API giữ toàn bộ suất và vé đã dùng trong bộ nhớ.
 - Mọi sự kiện chung một log lệnh, mỗi sự kiện thêm một topic, chưa có dọn dẹp.
 - Một người bấm hai lần cùng lúc có thể làm bỏ phí một số; số đó không cấp cho ai khác.
 
-Độ bền hai bên không ngang nhau: Kafka chờ ít nhất 2 trên 3 bản sao nhưng không ép ghi đĩa từng lượt; Postgres ép ghi đĩa nhưng mô hình thử chỉ có 1 máy. Thêm bản sao đồng bộ sẽ làm nhận suất chậm hơn số ở trên.
+Độ bền ba bên không ngang nhau: Kafka không ép ghi đĩa từng lượt; Postgres ép ghi đĩa nhưng mô hình thử chỉ có 1 máy. Thêm bản sao đồng bộ sẽ làm nhận suất chậm hơn số ở trên.
 
 ## Trước khi chạy thật
 
@@ -162,7 +180,7 @@ Bản Kafka là để so sánh, chưa đủ cho vận hành thật:
 WORKERS=4 make compare   # lớp phía trước, khoảng 5 phút
 WORKERS=1 MODES="worker worker" make compare   # chỉ Worker 1 tiến trình
 PROCS=4 make compare     # cả ba cùng 4 tiến trình, khoảng 3 phút
-make compare-core        # hai lõi, kèm gây sự cố, khoảng 6 phút
+make compare-core        # ba lõi, kèm gây sự cố, khoảng 9 phút
 ```
 
 Các lệnh tự dựng cụm và tắt cụm sau khi xong. Đừng chạy cùng lúc, chúng sẽ tranh CPU của nhau.

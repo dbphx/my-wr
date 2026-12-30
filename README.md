@@ -7,7 +7,7 @@ Khách lấy số, chờ tới lượt, rồi nhận một slot. Mỗi sự ki�
 
 Redis cấp số, Postgres giữ slot. Số không trùng kể cả khi Redis failover; slot không vượt N vì mỗi slot là một dòng trong Postgres. Chi tiết: [thiết kế](docs/superpowers/specs/2026-12-22-waiting-room-design.md).
 
-**[So sánh các cách làm và số đo mới nhất](docs/so-sanh/README.md)**: Nginx, Cloudflare CDN, Cloudflare Worker, và Redis + Postgres, Kafka + Redis.
+**[So sánh các cách làm và số đo mới nhất](docs/so-sanh/README.md)**: Nginx, Cloudflare CDN, Cloudflare Worker, và ba lõi: Redis + Postgres, Kafka + Redis, chỉ Redis.
 
 ## Chạy thử
 
@@ -58,7 +58,7 @@ Cần biết trước:
 - `max_rate` giới hạn số người được **gọi**, không phải số người vào. Người được gọi từ trước vẫn có thể vào dồn cùng một giây.
 - `max_inside` không tính sự kiện `inventory`, vì `capacity` của chúng là số vé.
 - Với `fixed_turn`, đồng hồ vẫn chạy khi khách đang chờ chỗ trống sau lúc được gọi.
-- Bản Kafka không hỗ trợ các mục này.
+- Bản Kafka và bản chỉ dùng Redis không hỗ trợ các mục này.
 
 ## Bốc thăm lúc mở bán
 
@@ -82,7 +82,7 @@ Cần biết trước:
 - Bốc thăm xóa lợi thế về tốc độ, không chặn một người dùng nhiều tài khoản. Mỗi tài khoản vẫn là một lượt bốc.
 - Bốc thăm cần Redis. Redis chết đúng lúc mở bán thì việc gọi số chờ tới khi nó hồi phục.
 - Ai có số bị mất khi Redis hỏng thì không được bốc, vẫn được gọi ở cuối nhóm.
-- Bản Kafka không hỗ trợ.
+- Bản Kafka và bản chỉ dùng Redis không hỗ trợ.
 
 ## Worker (Cloudflare)
 
@@ -112,7 +112,25 @@ Nên dùng Nginx, Cloudflare CDN hay Worker: xem [bảng so sánh](docs/so-sanh/
 
 ## Bản Kafka + Redis
 
-`make up-kafka` chạy cùng API trên Kafka thay cho Postgres, ở `http://127.0.0.1:18090`. Bản này dùng để so sánh; `make compare-core` đo và gây sự cố trên cả hai bản. Kết quả và lý do vẫn chọn Postgres: [bảng so sánh](docs/so-sanh/README.md#2-lõi-phát-số-và-giữ-chỗ).
+`make up-kafka` chạy cùng API trên Kafka thay cho Postgres, ở `http://127.0.0.1:18090`. Bản này dùng để so sánh; `make compare-core` đo và gây sự cố trên cả ba lõi. Kết quả và lý do vẫn chọn Postgres: [bảng so sánh](docs/so-sanh/README.md#2-lõi-phát-số-và-giữ-chỗ).
+
+## Bản chỉ dùng Redis
+
+Cùng API, không có Postgres. Redis chạy trên 3 máy và chỉ báo thành công khi master đã ghi đĩa và một bản sao đã nhận. Bản này dùng để so sánh.
+
+```sh
+make up-redis        # http://127.0.0.1:18091
+make worker-redis    # Worker đứng trước cụm này, tại http://127.0.0.1:8787
+make chaos-redis     # giết Redis master và một API giữa lúc bán
+make restart-redis   # khởi động lại cả cụm sau khi đổi master; cần cụm vừa dựng
+make down-redis      # dữ liệu được giữ lại; xóa hẳn: docker compose -f compose.redis.yml down -v
+```
+
+- Một máy Redis chết: không mất gì, nhưng việc bán dừng vài giây tới khi bản sao lên thay.
+- Hai máy chết cùng lúc có thể mất suất vừa bán; mất cả ba thì mất hết.
+- Phải có ít nhất một bản sao (`WR_REDIS_WAIT_REPLICAS` từ 1 trở lên). Không chạy được trên Redis Cluster.
+
+Số đo và lý do vẫn chọn Postgres: [bảng so sánh](docs/so-sanh/README.md#2-lõi-phát-số-và-giữ-chỗ).
 
 ## Luồng tích hợp
 
