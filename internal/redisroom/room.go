@@ -29,6 +29,14 @@ var (
 	eventScript string
 	//go:embed join.lua
 	joinScript string
+	//go:embed claim.lua
+	claimScript string
+	//go:embed change.lua
+	changeScript string
+	//go:embed spent.lua
+	spentScript string
+	//go:embed supply.lua
+	supplyScript string
 )
 
 const (
@@ -65,6 +73,13 @@ var outcomes = []struct {
 	{"NOT_FOUND", store.ErrNotFound},
 	{"EXISTS", store.ErrExists},
 	{"BAD_TRANSITION", store.ErrBadTransition},
+	{"NOT_OPEN", store.ErrNotOpen},
+	{"NOT_CALLED", store.ErrNotCalled},
+	{"NO_SLOT", store.ErrNoSlot},
+	{"SOLD_OUT", store.ErrSoldOut},
+	{"EXPIRED", store.ErrExpired},
+	{"CONFIRMED", store.ErrAlreadyConfirmed},
+	{"WRONG_MODE", store.ErrWrongMode},
 }
 
 // run executes a script and waits for the replicas on the same connection.
@@ -94,6 +109,11 @@ func outcome(err error) error {
 	for _, o := range outcomes {
 		if strings.Contains(err.Error(), o.code) {
 			return o.err
+		}
+	}
+	if _, min, ok := strings.Cut(err.Error(), "CAPACITY "); ok {
+		if n, bad := strconv.Atoi(min); bad == nil {
+			return &store.CapacityError{Min: n}
 		}
 	}
 	for _, s := range []string{"READONLY", "MASTERDOWN", "LOADING"} {
@@ -164,10 +184,12 @@ func (r *Room) read(ctx context.Context, ids []string) (map[string]store.Event, 
 	if len(ids) == 0 {
 		return out, nil
 	}
-	fields := make([]*redis.MapStringStringCmd, len(ids))
+	fields, held := make([]*redis.MapStringStringCmd, len(ids)), make([]*redis.IntCmd, len(ids))
+	// Read both at one moment: a slot moving from held to free must not look sold out.
 	if _, err := r.redis.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		for i, id := range ids {
 			fields[i] = p.HGetAll(ctx, key(id, "event"))
+			held[i] = p.ZCard(ctx, key(id, "held"))
 		}
 		return nil
 	}); err != nil {
@@ -180,7 +202,8 @@ func (r *Room) read(ctx context.Context, ids []string) (map[string]store.Event, 
 			continue
 		}
 		out[id] = store.Event{ID: id, Mode: f["mode"], State: f["state"], Capacity: int(num("capacity")), Rate: int(num("rate")),
-			HoldSeconds: int(num("hold")), Serving: num("serving"), Issued: num("seq"), Gaps: []store.Gap{}}
+			HoldSeconds: int(num("hold")), Serving: num("serving"), Issued: num("seq"), Gaps: []store.Gap{},
+			SoldOut: f["mode"] == store.ModeInventory && num("free") == 0 && held[i].Val() == 0}
 	}
 	return out, nil
 }
